@@ -23,7 +23,38 @@ type R<T> = Result<T, EditError>;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Command {
-    AddTrack { kind: TrackKind, name: Option<String> },
+    /// `index = None`: відео — над іншими відеодоріжками, текст — нагору, аудіо — вниз.
+    AddTrack {
+        kind: TrackKind,
+        name: Option<String>,
+        #[serde(default)]
+        index: Option<usize>,
+    },
+    /// Видалити доріжку разом з кліпами.
+    RemoveTrack { track: String },
+    RenameTrack { track: String, name: String },
+    /// Перемістити доріжку на позицію `index` (0 — нагорі). Верхні відеодоріжки перекривають нижні.
+    MoveTrack { track: String, index: usize },
+    SetTrackState {
+        track: String,
+        #[serde(default)]
+        muted: Option<bool>,
+        #[serde(default)]
+        hidden: Option<bool>,
+        #[serde(default)]
+        locked: Option<bool>,
+    },
+    /// Обрізання зі зсувом: наступні кліпи доріжки підтягуються, порожнеч не лишається.
+    /// `start` — новий початок вмісту (кліп лишається на місці), `end` — новий кінець.
+    RippleTrim { clip: String, start: Option<Time>, end: Option<Time> },
+    /// Зміщення стику між кліпом і наступним суміжним: обидва змінюються, загальна тривалість та сама.
+    RollEdit { clip: String, at: Time },
+    /// Прокрутка: інший фрагмент джерела в тих самих межах на таймлайні.
+    Slip { clip: String, delta: Time },
+    /// Ковзання: кліп рухається між сусідами, сусіди подовжуються/вкорочуються.
+    Slide { clip: String, delta: Time },
+    /// Зміна швидкості розтягуванням: нові межі кліпа, швидкість перераховується.
+    RateStretch { clip: String, start: Option<Time>, end: Option<Time> },
     ImportMedia { asset: MediaAsset },
     SetAnalysis { asset: String, analysis: MediaAnalysis },
     /// `start = None` — додати в кінець доріжки.
@@ -63,6 +94,15 @@ impl Command {
         use Command::*;
         match self {
             AddTrack { kind, .. } => format!("Додано доріжку ({kind:?})"),
+            RemoveTrack { track } => format!("Видалено доріжку {track}"),
+            RenameTrack { track, name } => format!("Доріжка {track} → «{}»", short(name)),
+            MoveTrack { track, index } => format!("Доріжка {track} на позицію {index}"),
+            SetTrackState { track, .. } => format!("Стан доріжки {track}"),
+            RippleTrim { clip, .. } => format!("Обрізано зі зсувом {clip}"),
+            RollEdit { clip, at } => format!("Стик після {clip} → {at}"),
+            Slip { clip, .. } => format!("Прокрутка вмісту {clip}"),
+            Slide { clip, .. } => format!("Ковзання {clip}"),
+            RateStretch { clip, .. } => format!("Розтягнуто швидкість {clip}"),
             ImportMedia { asset } => format!("Імпортовано «{}»", asset.name),
             SetAnalysis { asset, .. } => format!("Оновлено аналіз {asset}"),
             AddClip { track, asset, source_in, source_out, .. } => {
@@ -103,16 +143,213 @@ impl Command {
     pub fn apply(&self, p: &mut Project, origin: EditOrigin) -> R<Vec<String>> {
         use Command::*;
         let changed = match self {
-            AddTrack { kind, name } => {
+            AddTrack { kind, name, index } => {
                 let id = p.new_id("t");
-                let n = p.tracks.iter().filter(|t| t.kind == *kind).count() + 1;
-                let default = match kind {
-                    TrackKind::Video => format!("Відео {n}"),
-                    TrackKind::Audio => format!("Аудіо {n}"),
-                    TrackKind::Text => format!("Текст {n}"),
+                let prefix = match kind {
+                    TrackKind::Video => "Відео",
+                    TrackKind::Audio => "Аудіо",
+                    TrackKind::Text => "Текст",
                 };
-                p.tracks.push(Track { id: id.clone(), kind: *kind, name: name.clone().unwrap_or(default), clips: vec![], muted: false, hidden: false });
+                let mut n = p.tracks.iter().filter(|t| t.kind == *kind).count() + 1;
+                while p.tracks.iter().any(|t| t.name == format!("{prefix} {n}")) {
+                    n += 1;
+                }
+                let at = index.unwrap_or(match kind {
+                    TrackKind::Video => p.tracks.iter().position(|t| t.kind == TrackKind::Video).unwrap_or_else(|| p.tracks.iter().position(|t| t.kind == TrackKind::Audio).unwrap_or(p.tracks.len())),
+                    TrackKind::Text => 0,
+                    TrackKind::Audio => p.tracks.len(),
+                });
+                let t = Track { id: id.clone(), kind: *kind, name: name.clone().unwrap_or(format!("{prefix} {n}")), clips: vec![], muted: false, hidden: false, locked: false };
+                p.tracks.insert(at.min(p.tracks.len()), t);
                 vec![id]
+            }
+            RemoveTrack { track } => {
+                let i = p.tracks.iter().position(|t| &t.id == track).ok_or_else(|| nf(track))?;
+                if let Some(c) = p.tracks[i].clips.iter().find(|c| c.locked) {
+                    return Err(EditError::Locked(c.id.clone()));
+                }
+                if p.tracks[i].locked {
+                    return Err(EditError::Locked(track.clone()));
+                }
+                p.tracks.remove(i);
+                vec![track.clone()]
+            }
+            RenameTrack { track, name } => {
+                if name.trim().is_empty() {
+                    return Err(EditError::Invalid("назва не може бути порожньою".into()));
+                }
+                p.track_mut(track).ok_or_else(|| nf(track))?.name = name.trim().to_string();
+                vec![track.clone()]
+            }
+            MoveTrack { track, index } => {
+                let i = p.tracks.iter().position(|t| &t.id == track).ok_or_else(|| nf(track))?;
+                let t = p.tracks.remove(i);
+                p.tracks.insert((*index).min(p.tracks.len()), t);
+                vec![track.clone()]
+            }
+            SetTrackState { track, muted, hidden, locked } => {
+                let t = p.track_mut(track).ok_or_else(|| nf(track))?;
+                if let Some(m) = muted {
+                    t.muted = *m;
+                }
+                if let Some(h) = hidden {
+                    t.hidden = *h;
+                }
+                if let Some(l) = locked {
+                    t.locked = *l;
+                }
+                vec![track.clone()]
+            }
+            RippleTrim { clip, start, end } => {
+                let (ti, ci) = p.find_clip(clip).ok_or_else(|| nf(clip))?;
+                editable(p, clip)?;
+                let c = p.tracks[ti].clips[ci].clone();
+                let (old_start, old_end) = (c.start, c.end());
+                // Скільки знімаємо/додаємо з голови і хвоста.
+                let head = start.map(|s| s - old_start).unwrap_or(Time::ZERO);
+                let tail = end.map(|e| e - old_end).unwrap_or(Time::ZERO);
+                let new_dur = c.duration - head + tail;
+                if new_dur <= Time::ZERO {
+                    return Err(EditError::Invalid("кліп став би порожнім".into()));
+                }
+                let shift = tail - head;
+                {
+                    let cm = &mut p.tracks[ti].clips[ci];
+                    if let ClipKind::Media { source_in, .. } = &mut cm.kind {
+                        let ns = *source_in + head.scale(cm.speed);
+                        if ns < Time::ZERO {
+                            return Err(EditError::Invalid("не можна розтягнути кліп раніше за початок медіа".into()));
+                        }
+                        *source_in = ns;
+                    }
+                    cm.duration = new_dur;
+                    cm.origin = origin;
+                }
+                check_source_bounds(p, clip)?;
+                let mut changed = vec![clip.clone()];
+                for o in p.tracks[ti].clips.iter_mut().filter(|o| o.id != *clip && o.start >= old_end) {
+                    if o.locked {
+                        return Err(EditError::Locked(o.id.clone()));
+                    }
+                    o.start = o.start + shift;
+                    changed.push(o.id.clone());
+                }
+                p.tracks[ti].sort();
+                changed
+            }
+            RollEdit { clip, at } => {
+                let (ti, ci) = p.find_clip(clip).ok_or_else(|| nf(clip))?;
+                editable(p, clip)?;
+                let left = p.tracks[ti].clips[ci].clone();
+                let cut = left.end();
+                let ri = p.tracks[ti].clips.iter().position(|o| o.id != left.id && (o.start - cut).0.abs() <= FRAME_EPS).ok_or_else(|| EditError::Invalid(format!("після {clip} немає суміжного кліпа")))?;
+                let right_id = p.tracks[ti].clips[ri].id.clone();
+                editable(p, &right_id)?;
+                let d = *at - cut;
+                if *at <= left.start || *at >= p.tracks[ti].clips[ri].end() {
+                    return Err(EditError::Invalid("стик має лишатися всередині обох кліпів".into()));
+                }
+                p.tracks[ti].clips[ci].duration = left.duration + d;
+                p.tracks[ti].clips[ci].origin = origin;
+                let r = &mut p.tracks[ti].clips[ri];
+                if let ClipKind::Media { source_in, .. } = &mut r.kind {
+                    let ns = *source_in + d.scale(r.speed);
+                    if ns < Time::ZERO {
+                        return Err(EditError::Invalid("наступний кліп не можна подовжити раніше за початок медіа".into()));
+                    }
+                    *source_in = ns;
+                }
+                r.start = *at;
+                r.duration = r.duration - d;
+                r.origin = origin;
+                check_source_bounds(p, clip)?;
+                check_source_bounds(p, &right_id)?;
+                vec![clip.clone(), right_id]
+            }
+            Slip { clip, delta } => {
+                let c = editable(p, clip)?;
+                let speed = c.speed;
+                match &mut c.kind {
+                    ClipKind::Media { source_in, .. } => {
+                        let ns = *source_in + delta.scale(speed);
+                        if ns < Time::ZERO {
+                            return Err(EditError::Invalid("далі початку медіа прокрутити не можна".into()));
+                        }
+                        *source_in = ns;
+                    }
+                    _ => return Err(EditError::Invalid("прокрутка лише для медіакліпів".into())),
+                }
+                c.origin = origin;
+                check_source_bounds(p, clip)?;
+                vec![clip.clone()]
+            }
+            Slide { clip, delta } => {
+                let (ti, ci) = p.find_clip(clip).ok_or_else(|| nf(clip))?;
+                editable(p, clip)?;
+                let c = p.tracks[ti].clips[ci].clone();
+                let d = *delta;
+                if c.start + d < Time::ZERO {
+                    return Err(EditError::Invalid("кліп не може початися раніше нуля".into()));
+                }
+                let prev = p.tracks[ti].clips.iter().position(|o| o.id != c.id && (o.end() - c.start).0.abs() <= FRAME_EPS);
+                let next = p.tracks[ti].clips.iter().position(|o| o.id != c.id && (o.start - c.end()).0.abs() <= FRAME_EPS);
+                let mut changed = vec![clip.clone()];
+                if let Some(pi) = prev {
+                    let id = p.tracks[ti].clips[pi].id.clone();
+                    editable(p, &id)?;
+                    let pc = &mut p.tracks[ti].clips[pi];
+                    pc.duration = pc.duration + d;
+                    pc.origin = origin;
+                    if pc.duration <= Time::ZERO {
+                        return Err(EditError::Invalid("попередній кліп став би порожнім".into()));
+                    }
+                    check_source_bounds(p, &id)?;
+                    changed.push(id);
+                }
+                if let Some(ni) = next {
+                    let id = p.tracks[ti].clips[ni].id.clone();
+                    editable(p, &id)?;
+                    let nc = &mut p.tracks[ti].clips[ni];
+                    if let ClipKind::Media { source_in, .. } = &mut nc.kind {
+                        let ns = *source_in + d.scale(nc.speed);
+                        if ns < Time::ZERO {
+                            return Err(EditError::Invalid("наступний кліп не можна подовжити раніше за початок медіа".into()));
+                        }
+                        *source_in = ns;
+                    }
+                    nc.start = nc.start + d;
+                    nc.duration = nc.duration - d;
+                    nc.origin = origin;
+                    if nc.duration <= Time::ZERO {
+                        return Err(EditError::Invalid("наступний кліп став би порожнім".into()));
+                    }
+                    changed.push(id);
+                }
+                let cm = &mut p.tracks[ti].clips[ci];
+                cm.start = cm.start + d;
+                cm.origin = origin;
+                p.tracks[ti].sort();
+                changed
+            }
+            RateStretch { clip, start, end } => {
+                let c = editable(p, clip)?;
+                if !matches!(c.kind, ClipKind::Media { .. }) {
+                    return Err(EditError::Invalid("зміна швидкості лише для медіакліпів".into()));
+                }
+                let ns = start.unwrap_or(c.start);
+                let ne = end.unwrap_or(c.end());
+                if ne <= ns || ns < Time::ZERO {
+                    return Err(EditError::Invalid("некоректні межі".into()));
+                }
+                let speed = c.source_len().secs() / (ne - ns).secs();
+                if !(0.1..=10.0).contains(&speed) {
+                    return Err(EditError::Invalid(format!("швидкість {speed:.2}x поза межами 0.1–10")));
+                }
+                c.speed = (speed * 10000.0).round() / 10000.0;
+                c.start = ns;
+                c.duration = ne - ns;
+                c.origin = origin;
+                vec![clip.clone()]
             }
             ImportMedia { asset } => {
                 let mut a = asset.clone();
@@ -210,6 +447,7 @@ impl Command {
             }
             SplitClip { clip, at } => {
                 let (ti, ci) = p.find_clip(clip).ok_or_else(|| nf(clip))?;
+                track_unlocked(p, ti)?;
                 let new_id = p.new_id("c");
                 split_at(&mut p.tracks[ti], ci, *at, new_id.clone(), origin)?;
                 vec![clip.clone(), new_id]
@@ -240,6 +478,7 @@ impl Command {
                     return Err(EditError::Invalid("початок не може бути від'ємним".into()));
                 }
                 let (ti, ci) = p.find_clip(clip).ok_or_else(|| nf(clip))?;
+                track_unlocked(p, ti)?;
                 if p.tracks[ti].clips[ci].locked {
                     return Err(EditError::Locked(clip.clone()));
                 }
@@ -251,6 +490,7 @@ impl Command {
                     None => ti,
                 };
                 let is_text = matches!(c.kind, ClipKind::Text { .. });
+                track_unlocked(p, target)?;
                 if is_text != (p.tracks[target].kind == TrackKind::Text) {
                     return Err(EditError::Invalid("тип кліпа не відповідає типу доріжки".into()));
                 }
@@ -261,6 +501,7 @@ impl Command {
             DeleteClips { clips, ripple } => {
                 for id in clips {
                     let (ti, ci) = p.find_clip(id).ok_or_else(|| nf(id))?;
+                    track_unlocked(p, ti)?;
                     let c = &p.tracks[ti].clips[ci];
                     if c.locked {
                         return Err(EditError::Locked(id.clone()));
@@ -439,7 +680,22 @@ fn effect_name(e: &Effect) -> &'static str {
     }
 }
 
+fn track_unlocked(p: &Project, ti: usize) -> R<()> {
+    if p.tracks[ti].locked {
+        return Err(EditError::Locked(p.tracks[ti].name.clone()));
+    }
+    Ok(())
+}
+
+/// Допуск суміжності кліпів (≈ 1 мс).
+const FRAME_EPS: i64 = crate::time::TICKS_PER_SEC / 1000;
+
 fn editable<'a>(p: &'a mut Project, id: &str) -> R<&'a mut Clip> {
+    if let Some((ti, _)) = p.find_clip(id) {
+        if p.tracks[ti].locked {
+            return Err(EditError::Locked(id.to_string()));
+        }
+    }
     let c = p.clip_mut(id).ok_or_else(|| nf(id))?;
     if c.locked {
         return Err(EditError::Locked(id.to_string()));

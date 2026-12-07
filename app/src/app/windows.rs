@@ -74,7 +74,21 @@ impl EditRoomApp {
         let mut open = self.show_export;
         egui::Window::new("Експорт").open(&mut open).collapsible(false).show(ctx, |ui| {
             let s = self.editor.lock().unwrap().project.settings.clone();
-            ui.label(format!("Формат: {}x{}, {:.2} fps", s.width, s.height, s.fps()));
+            ui.horizontal(|ui| {
+                ui.label("Якість кадру:");
+                for (h, l) in [(720, "720p"), (1080, "1080p Full HD"), (1440, "1440p 2K"), (2160, "2160p 4K")] {
+                    ui.selectable_value(&mut self.export_height, h, l);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Кадрів/с:");
+                ui.selectable_value(&mut self.export_fps, 0, format!("як у проєкті ({:.0})", s.fps()));
+                for f in [24, 25, 30, 50, 60] {
+                    ui.selectable_value(&mut self.export_fps, f, f.to_string());
+                }
+            });
+            let (w, h) = super::export_size(&s, self.export_height);
+            ui.label(RichText::new(format!("Вихід: {w}x{h}, MP4")).strong());
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.export_codec_h265, false, "H.264 (сумісний)");
                 ui.selectable_value(&mut self.export_codec_h265, true, "H.265 (менший файл)");
@@ -85,10 +99,23 @@ impl EditRoomApp {
                     ui.add(egui::ProgressBar::new(p).show_percentage());
                 }
                 None => {
-                    if ui.button("Експортувати MP4…").clicked() {
+                    if crate::theme::primary_button(ui, "Експортувати MP4…").clicked() {
+                        self.export_result = None;
                         self.start_export(ctx);
                     }
                 }
+            }
+            match &self.export_result {
+                Some(Ok(p)) => {
+                    ui.label(RichText::new(format!("Готово: {p}")).color(crate::theme::OK));
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new("Помилка експорту:").color(crate::theme::ERR));
+                    egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                        ui.add(egui::TextEdit::multiline(&mut e.as_str()).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY));
+                    });
+                }
+                None => {}
             }
         });
         self.show_export = open;
@@ -103,8 +130,14 @@ impl EditRoomApp {
                 Job::ExportDone(r) => {
                     self.export_progress = None;
                     match r {
-                        Ok(p) => self.toast(format!("Експортовано: {}", p.display()), false),
-                        Err(e) => self.toast(format!("Експорт не вдався: {e}"), true),
+                        Ok(p) => {
+                            self.export_result = Some(Ok(p.display().to_string()));
+                            self.toast(format!("Експортовано: {}", p.display()), false)
+                        }
+                        Err(e) => {
+                            self.export_result = Some(Err(e.clone()));
+                            self.toast("Експорт не вдався, подробиці у вікні експорту", true)
+                        }
                     }
                 }
                 Job::KeyChecked(r) => match r {
@@ -112,6 +145,32 @@ impl EditRoomApp {
                     Err(e) => self.key_status = format!("Ключ не пройшов перевірку: {e}"),
                 },
             }
+        }
+    }
+
+    pub(super) fn rename_window(&mut self, ctx: &egui::Context) {
+        let Some((id, mut name)) = self.rename_track.take() else { return };
+        let mut open = true;
+        let mut done = None;
+        egui::Window::new("Назва доріжки").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
+            let r = ui.text_edit_singleline(&mut name);
+            r.request_focus();
+            ui.horizontal(|ui| {
+                if ui.button("Зберегти").clicked() || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                    done = Some(true);
+                }
+                if ui.button("Скасувати").clicked() {
+                    done = Some(false);
+                }
+            });
+        });
+        match done {
+            Some(true) => {
+                self.apply(Command::RenameTrack { track: id, name });
+            }
+            Some(false) => {}
+            None if open => self.rename_track = Some((id, name)),
+            None => {}
         }
     }
 }

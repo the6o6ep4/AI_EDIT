@@ -7,7 +7,7 @@ use er_core::{Project, Time};
 use std::collections::VecDeque;
 use std::io::Read;
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 type Buf = Arc<Mutex<VecDeque<f32>>>;
@@ -18,14 +18,17 @@ pub struct AudioPlayer {
     rate: u32,
     channels: u16,
     generation: Arc<AtomicU64>,
+    /// Звук іде лише після відкриття (коли з'явився перший кадр відео).
+    gate: Arc<AtomicBool>,
     pub error: Option<String>,
 }
 
 impl AudioPlayer {
     pub fn new() -> AudioPlayer {
         let buf: Buf = Arc::new(Mutex::new(VecDeque::new()));
-        let mut p = AudioPlayer { _stream: None, buf: buf.clone(), rate: 48000, channels: 2, generation: Arc::new(AtomicU64::new(0)), error: None };
-        match open_stream(buf) {
+        let gate = Arc::new(AtomicBool::new(false));
+        let mut p = AudioPlayer { _stream: None, buf: buf.clone(), rate: 48000, channels: 2, generation: Arc::new(AtomicU64::new(0)), gate: gate.clone(), error: None };
+        match open_stream(buf, gate) {
             Ok((s, rate, ch)) => {
                 p._stream = Some(s);
                 p.rate = rate;
@@ -41,6 +44,10 @@ impl AudioPlayer {
     }
 
     /// Почати відтворення звуку таймлайну з моменту `from`.
+    pub fn open_gate(&self) {
+        self.gate.store(true, Ordering::SeqCst);
+    }
+
     pub fn play(&mut self, p: &Project, from: Time) {
         self.stop();
         if !self.available() {
@@ -95,31 +102,38 @@ impl AudioPlayer {
     }
 
     pub fn stop(&mut self) {
+        self.gate.store(false, Ordering::SeqCst);
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.buf.lock().unwrap().clear();
     }
 }
 
-fn open_stream(buf: Buf) -> Result<(cpal::Stream, u32, u16), String> {
+fn open_stream(buf: Buf, gate: Arc<AtomicBool>) -> Result<(cpal::Stream, u32, u16), String> {
     let host = cpal::default_host();
     let dev = host.default_output_device().ok_or("немає пристрою виводу звуку")?;
     let cfg = dev.default_output_config().map_err(|e| e.to_string())?;
     let (rate, ch) = (cfg.sample_rate(), cfg.channels());
     let s = match cfg.sample_format() {
-        cpal::SampleFormat::F32 => build::<f32>(&dev, cfg.config(), buf),
-        cpal::SampleFormat::I16 => build::<i16>(&dev, cfg.config(), buf),
-        cpal::SampleFormat::U16 => build::<u16>(&dev, cfg.config(), buf),
-        cpal::SampleFormat::I32 => build::<i32>(&dev, cfg.config(), buf),
+        cpal::SampleFormat::F32 => build::<f32>(&dev, cfg.config(), buf, gate),
+        cpal::SampleFormat::I16 => build::<i16>(&dev, cfg.config(), buf, gate),
+        cpal::SampleFormat::U16 => build::<u16>(&dev, cfg.config(), buf, gate),
+        cpal::SampleFormat::I32 => build::<i32>(&dev, cfg.config(), buf, gate),
         f => return Err(format!("непідтримуваний формат звуку {f}")),
     }?;
     s.play().map_err(|e| e.to_string())?;
     Ok((s, rate, ch))
 }
 
-fn build<T: SizedSample + FromSample<f32>>(dev: &cpal::Device, cfg: cpal::StreamConfig, buf: Buf) -> Result<cpal::Stream, String> {
+fn build<T: SizedSample + FromSample<f32>>(dev: &cpal::Device, cfg: cpal::StreamConfig, buf: Buf, gate: Arc<AtomicBool>) -> Result<cpal::Stream, String> {
     dev.build_output_stream(
         cfg,
         move |out: &mut [T], _| {
+            if !gate.load(Ordering::Relaxed) {
+                for s in out.iter_mut() {
+                    *s = T::from_sample(0.0f32);
+                }
+                return;
+            }
             let mut b = buf.lock().unwrap();
             for s in out.iter_mut() {
                 *s = T::from_sample(b.pop_front().unwrap_or(0.0));

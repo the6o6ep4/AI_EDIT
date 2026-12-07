@@ -660,7 +660,7 @@ async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, Too
                 TrackKindArg::Audio => TrackKind::Audio,
                 TrackKindArg::Text => TrackKind::Text,
             };
-            edit(ctx, Command::AddTrack { kind, name: None })
+            edit(ctx, Command::AddTrack { kind, name: None, index: None })
         }
         "set_format" => {
             let a: SetFormat = parse(input)?;

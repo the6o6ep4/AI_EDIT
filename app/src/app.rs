@@ -155,6 +155,10 @@ pub struct EditRoomApp {
     export_progress: Option<f32>,
     export_codec_h265: bool,
     export_crf: u8,
+    /// Висота кадру експорту (720/1080/1440/2160), ширина — за пропорціями проєкту.
+    export_height: u32,
+    export_fps: u32,
+    export_result: Option<Result<String, String>>,
     preview: Preview,
     preview_aspect: f32,
     timeline: TimelineState,
@@ -175,6 +179,8 @@ pub struct EditRoomApp {
     audio: AudioPlayer,
     /// Ревізія проєкту, з якою запущено звук (перезапуск після змін).
     audio_rev: u64,
+    /// Перейменування доріжки: (id, нова назва).
+    rename_track: Option<(String, String)>,
 }
 
 impl EditRoomApp {
@@ -203,6 +209,9 @@ impl EditRoomApp {
             export_progress: None,
             export_codec_h265: false,
             export_crf: 20,
+            export_height: 1080,
+            export_fps: 0,
+            export_result: None,
             preview: Preview::new(cc.egui_ctx.clone(), aspect),
             preview_aspect: aspect,
             timeline: TimelineState::default(),
@@ -222,6 +231,7 @@ impl EditRoomApp {
             cache: MediaCache::new(),
             audio: AudioPlayer::new(),
             audio_rev: 0,
+            rename_track: None,
         }
     }
 
@@ -305,7 +315,7 @@ impl EditRoomApp {
                 return self.select_new(ids);
             }
         }
-        let r = self.editor.lock().unwrap().apply(Command::AddTrack { kind: TrackKind::Text, name: None }, EditOrigin::User);
+        let r = self.editor.lock().unwrap().apply(Command::AddTrack { kind: TrackKind::Text, name: None, index: None }, EditOrigin::User);
         if let Some(t) = r.ok().and_then(|ids| ids.first().cloned()) {
             let r = self.editor.lock().unwrap().apply(Command::AddText { track: t, start: at, duration: dur, text: text.into(), style: Some(style) }, EditOrigin::User);
             match r {
@@ -409,6 +419,8 @@ impl EditRoomApp {
         let opts = er_media::export::ExportOptions {
             codec: if self.export_codec_h265 { er_media::export::Codec::H265 } else { er_media::export::Codec::H264 },
             crf: self.export_crf,
+            size: Some(export_size(&project.settings, self.export_height)),
+            fps: (self.export_fps > 0).then_some((self.export_fps, 1)),
             ..Default::default()
         };
         let tx = self.jobs_tx.clone();
@@ -561,6 +573,12 @@ impl EditRoomApp {
             return;
         }
         use egui::{Key, Modifiers};
+        use crate::timeline::Tool;
+        for (k, t) in [(Key::V, Tool::Select), (Key::C, Tool::Razor), (Key::B, Tool::Ripple), (Key::N, Tool::Roll), (Key::Y, Tool::Slip), (Key::U, Tool::Slide), (Key::R, Tool::Stretch)] {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k)) {
+                self.timeline.tool = t;
+            }
+        }
         let (dup, home, end) = ctx.input_mut(|i| (i.consume_key(Modifiers::COMMAND, Key::D), i.consume_key(Modifiers::NONE, Key::Home), i.consume_key(Modifiers::NONE, Key::End)));
         if dup {
             self.duplicate_selected();
@@ -637,26 +655,35 @@ impl EditRoomApp {
     fn seek(&mut self, t: Time) {
         self.playhead = t;
         if self.playing.is_some() {
-            self.playing = Some((Instant::now(), t));
-            self.restart_audio();
+            self.start_playback();
         }
     }
 
-    fn restart_audio(&mut self) {
-        if self.playing.is_some() && self.prefs.preview_audio {
-            let (rev, p) = {
-                let ed = self.editor.lock().unwrap();
-                (ed.revision, ed.project.clone())
-            };
-            self.audio_rev = rev;
+    /// (Пере)запуск відтворення з плейхеда: відео і звук стартують разом із першим кадром.
+    fn start_playback(&mut self) {
+        let (rev, p) = {
+            let ed = self.editor.lock().unwrap();
+            (ed.revision, ed.project.clone())
+        };
+        self.audio_rev = rev;
+        self.preview.play(&p, self.playhead);
+        if self.prefs.preview_audio {
             self.audio.play(&p, self.playhead);
         } else {
             self.audio.stop();
+        }
+        self.playing = Some((Instant::now(), self.playhead));
+    }
+
+    fn restart_audio(&mut self) {
+        if self.playing.is_some() {
+            self.start_playback();
         }
     }
 
     fn stop_playback(&mut self) {
         self.playing = None;
+        self.preview.stop();
         self.audio.stop();
     }
 
@@ -665,11 +692,13 @@ impl EditRoomApp {
             self.stop_playback();
         } else {
             let end = self.editor.lock().unwrap().project.duration();
+            if end == Time::ZERO {
+                return;
+            }
             if self.playhead >= end {
                 self.playhead = Time::ZERO;
             }
-            self.playing = Some((Instant::now(), self.playhead));
-            self.restart_audio();
+            self.start_playback();
         }
     }
 
@@ -691,6 +720,14 @@ impl EditRoomApp {
     }
 }
 
+/// Розмір кадру експорту: «висота» — коротша сторона (1080p для 9:16 = 1080x1920).
+fn export_size(s: &Settings, short: u32) -> (u32, u32) {
+    let (w, h) = (s.width as f64, s.height as f64);
+    let k = short as f64 / w.min(h);
+    let even = |x: f64| ((x.round() as u32) / 2 * 2).max(2);
+    (even(w * k), even(h * k))
+}
+
 impl eframe::App for EditRoomApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -709,14 +746,19 @@ impl eframe::App for EditRoomApp {
             let ed = self.editor.lock().unwrap();
             (ed.project.duration(), ed.revision)
         };
-        if let Some((t0, from)) = self.playing {
-            self.playhead = from + Time::from_secs(t0.elapsed().as_secs_f64());
+        if let Some((t0, _)) = self.playing {
+            if let Some(t) = self.preview.playback_time() {
+                self.playhead = t;
+            }
+            if self.preview.clock_started() {
+                self.audio.open_gate();
+            }
             if self.playhead >= duration {
                 self.playhead = duration;
                 self.stop_playback();
-            } else if rev != self.audio_rev {
-                // Проєкт змінився під час відтворення (напр., агент) — перезапускаємо звук.
-                self.restart_audio();
+            } else if rev != self.audio_rev && t0.elapsed().as_millis() > 400 {
+                // Проєкт змінився під час відтворення (напр., агент) — перезапуск з поточного місця.
+                self.start_playback();
             }
             ctx.request_repaint();
         }
@@ -733,10 +775,16 @@ impl eframe::App for EditRoomApp {
                 self.seen_rev = ed.revision;
                 self.preview.invalidate();
             }
-            self.preview.request(&ed.project, self.playhead, self.playing.is_some());
+            if self.playing.is_none() {
+                self.preview.scrub(&ed.project, ed.revision, self.playhead);
+            }
             self.cache.update(&ctx, &ed.project);
         }
-        self.preview.update_texture(&ctx);
+        self.preview.update_texture();
+        let perr = self.preview.error.lock().unwrap().take();
+        if let Some(e) = perr {
+            self.toast(format!("Прев'ю: {e}"), true);
+        }
 
         egui::Panel::top("topbar")
             .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(12, 8)))
@@ -765,6 +813,7 @@ impl eframe::App for EditRoomApp {
 
         self.settings_window(&ctx);
         self.export_window(&ctx);
+        self.rename_window(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

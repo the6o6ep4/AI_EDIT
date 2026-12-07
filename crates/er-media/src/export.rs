@@ -1,17 +1,40 @@
-//! Експорт проєкту у файл через один виклик ffmpeg з `filter_complex`.
+//! Рендер таймлайну через один виклик ffmpeg з `filter_complex`. Той самий граф
+//! використовується для експорту файлу, кадрів прев'ю і плавного відтворення.
 //!
-//! Відео: перша видима відеодоріжка, чорні вставки на місці пропусків, кадрування, ефекти,
-//! переходи (з чорного — `fade`, решта — `xfade` з останнім кадром попереднього кліпа).
-//! Текст: `drawtext`. Звук: усі кліпи з урахуванням швидкості, гучності, згасань, зведення `amix`.
-//! Той самий аудіограф використовується для звуку в прев'ю.
+//! Відео: кожна видима відеодоріжка складається з кліпів і прозорих пропусків,
+//! доріжки накладаються одна на одну (верхня в списку — поверх). Кожен кліп — окремий
+//! вхід з `-ss`, тож рендер з середини довгого файлу не декодує його з початку.
+//! Текст: `drawtext` з вбудованим шрифтом. Звук: усі кліпи, зведення `amix`.
 
 use crate::filters::{self, secs};
 use crate::{command, ffmpeg_bin};
 use anyhow::{bail, Context, Result};
-use er_core::{ClipKind, Project, Time, TrackKind, TransitionKind};
+use er_core::{ClipKind, Command, EditOrigin, Editor, Project, Time, TrackKind, TransitionKind};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
+
+static FONT: &[u8] = include_bytes!("../assets/DejaVuSans-Bold.ttf");
+
+/// Шлях до вбудованого шрифту (пишеться в тимчасову теку один раз).
+pub fn font_file() -> Option<PathBuf> {
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let p = std::env::temp_dir().join(format!("edit-room-font-{}.ttf", FONT.len()));
+        if std::fs::metadata(&p).map(|m| m.len() as usize == FONT.len()).unwrap_or(false) {
+            return Some(p);
+        }
+        std::fs::write(&p, FONT).ok().map(|_| p)
+    })
+    .clone()
+}
+
+/// Екранування шляху для опцій фільтрів (`C:\\x` -> `C\\:/x`).
+fn filter_path(p: &Path) -> String {
+    p.to_string_lossy().replace('\\', "/").replace(':', "\\:").replace('\'', "\\'")
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Codec {
@@ -26,26 +49,34 @@ pub struct ExportOptions {
     pub crf: u8,
     /// Тека для тимчасових файлів (тексти для drawtext).
     pub temp_dir: PathBuf,
+    /// Роздільна здатність виходу; `None` — як у проєкті.
+    pub size: Option<(u32, u32)>,
+    /// Частота кадрів (чисельник, знаменник); `None` — як у проєкті.
+    pub fps: Option<(u32, u32)>,
 }
 
 impl Default for ExportOptions {
     fn default() -> Self {
-        ExportOptions { codec: Codec::H264, crf: 20, temp_dir: std::env::temp_dir() }
+        ExportOptions { codec: Codec::H264, crf: 20, temp_dir: std::env::temp_dir(), size: None, fps: None }
+    }
+}
+
+/// Тимчасові файли рендера; видаляються разом з планом.
+#[derive(Default)]
+struct TempFiles(Vec<PathBuf>);
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for f in &self.0 {
+            let _ = std::fs::remove_file(f);
+        }
     }
 }
 
 pub struct ExportPlan {
     pub args: Vec<String>,
     pub duration: Time,
-    temp_files: Vec<PathBuf>,
-}
-
-impl Drop for ExportPlan {
-    fn drop(&mut self) {
-        for f in &self.temp_files {
-            let _ = std::fs::remove_file(f);
-        }
-    }
+    _temp: TempFiles,
 }
 
 /// Ланцюжок atempo (кожен фільтр приймає 0.5..2.0).
@@ -69,46 +100,205 @@ fn hex(c: [u8; 4]) -> String {
     format!("0x{:02x}{:02x}{:02x}@{:.2}", c[0], c[1], c[2], c[3] as f32 / 255.0)
 }
 
+/// Входи ffmpeg: по одному на кліп, з перемоткою до потрібного місця.
 #[derive(Default)]
-struct Inputs(Vec<String>);
+struct Inputs {
+    args: Vec<String>,
+    by_clip: HashMap<String, usize>,
+    n: usize,
+}
 
 impl Inputs {
-    fn idx(&mut self, path: &str) -> usize {
-        if let Some(i) = self.0.iter().position(|x| x == path) {
-            i
-        } else {
-            self.0.push(path.to_string());
-            self.0.len() - 1
+    fn clip(&mut self, clip: &str, path: &str, from: Time, len: Time) -> usize {
+        if let Some(i) = self.by_clip.get(clip) {
+            return *i;
         }
-    }
-
-    fn args(&self) -> Vec<String> {
-        self.0.iter().flat_map(|p| ["-i".to_string(), p.clone()]).collect()
+        let i = self.n;
+        self.n += 1;
+        self.args.extend(["-ss".into(), secs(from.max(Time::ZERO)), "-t".into(), secs(len + Time::from_secs(0.5)), "-i".into(), path.to_string()]);
+        self.by_clip.insert(clip.to_string(), i);
+        i
     }
 }
 
-/// Аудіограф: усі звукові кліпи від моменту `from`. Повертає мітку виходу.
-fn audio_graph(p: &Project, from: Time, total: Time, inputs: &mut Inputs, graph: &mut Vec<String>) -> String {
-    let vtrack = p.tracks.iter().find(|t| t.kind == TrackKind::Video && !t.hidden).map(|t| t.id.clone());
-    let mut asegs = vec![];
-    for t in p.tracks.iter().filter(|t| t.kind != TrackKind::Text && !t.muted) {
-        if t.kind == TrackKind::Video && vtrack.as_deref() != Some(t.id.as_str()) {
+/// Параметри рендера: розмір кадру, частота, тривалість.
+#[derive(Clone, Copy, Debug)]
+pub struct Spec {
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    /// Точна тривалість результату; `None` — до кінця останнього кліпа.
+    pub duration: Option<Time>,
+}
+
+impl Spec {
+    pub fn of(p: &Project) -> Spec {
+        Spec { width: p.settings.width, height: p.settings.height, fps_num: p.settings.fps_num, fps_den: p.settings.fps_den, duration: None }
+    }
+}
+
+struct Graph {
+    inputs: Inputs,
+    filters: Vec<String>,
+    video: String,
+    audio: Option<String>,
+    duration: Time,
+    temp: TempFiles,
+}
+
+/// Відеограф: доріжки з прозорими пропусками, накладені на чорне тло, і текст.
+fn video_graph(p: &Project, s: &Spec, total: Time, inputs: &mut Inputs, g: &mut Vec<String>, temp_dir: &Path, temp: &mut TempFiles) -> Result<String> {
+    let (w, h) = (s.width & !1, s.height & !1);
+    let fps = format!("{}/{}", s.fps_num, s.fps_den);
+    let norm = format!("fps={fps},settb=AVTB,format=yuva420p");
+    g.push(format!("color=c=black:s={w}x{h}:r={fps}:d={},setsar=1,settb=AVTB,format=yuv420p[base]", secs(total)));
+    let mut base = "base".to_string();
+
+    // Знизу догори: остання відеодоріжка в списку — найнижчий шар.
+    let tracks: Vec<_> = p.tracks.iter().filter(|t| t.kind == TrackKind::Video && !t.hidden).collect();
+    for (tn, t) in tracks.iter().rev().enumerate() {
+        let mut clips: Vec<_> = t
+            .clips
+            .iter()
+            .filter(|c| c.start < total)
+            .filter_map(|c| match &c.kind {
+                ClipKind::Media { asset, source_in } => p.asset(asset).filter(|a| a.has_video).map(|a| (c, a, *source_in)),
+                _ => None,
+            })
+            .collect();
+        if clips.is_empty() {
             continue;
         }
-        for c in &t.clips {
+        clips.sort_by_key(|(c, _, _)| c.start);
+        struct Seg {
+            label: String,
+            dur: Time,
+            xfade: Option<(TransitionKind, Time)>,
+        }
+        let mut segs: Vec<Seg> = vec![];
+        let mut cursor = Time::ZERO;
+        let gap = |d: Time, label: String, g: &mut Vec<String>| {
+            g.push(format!("color=c=black@0.0:s={w}x{h}:r={fps}:d={},setsar=1,{norm}[{label}]", secs(d)));
+            Seg { label, dur: d, xfade: None }
+        };
+        for (c, a, source_in) in clips {
+            if c.start > cursor {
+                let l = format!("g{tn}_{}", segs.len());
+                segs.push(gap(c.start - cursor, l, g));
+            }
+            let len = c.source_len();
+            let i = inputs.clip(&c.id, &a.path, source_in, len);
+            let mut chain = format!("[{i}:v]trim=end={},setpts=(PTS-STARTPTS)/{:.5},{}", secs(len), c.speed, filters::clip_look(&c.framing, &c.effects, w, h));
+            chain += ",format=yuva420p";
+            if c.opacity < 0.999 {
+                chain += &format!(",colorchannelmixer=aa={:.3}", c.opacity.max(0.0));
+            }
+            let mut xfade = None;
+            if let Some(tr) = c.transition_in {
+                let prev_adjacent = segs.last().map(|s| !s.label.starts_with('g')).unwrap_or(false);
+                match filters::xfade_name(tr.kind) {
+                    Some(_) if prev_adjacent => xfade = Some((tr.kind, tr.duration.min(c.duration))),
+                    _ => chain += &format!(",fade=t=in:st=0:d={}:alpha=1", secs(tr.duration)),
+                }
+            }
+            chain += &format!(",trim=duration={},{norm}", secs(c.duration));
+            let l = format!("v{tn}_{}", segs.len());
+            g.push(format!("{chain}[{l}]"));
+            segs.push(Seg { label: l, dur: c.duration, xfade });
+            cursor = c.end();
+        }
+        if total > cursor {
+            let l = format!("g{tn}_{}", segs.len());
+            segs.push(gap(total - cursor, l, g));
+        }
+        // Склеювання доріжки: concat або xfade з "заморожуванням" останнього кадру попереднього.
+        let mut acc = segs[0].label.clone();
+        let mut acc_len = segs[0].dur;
+        for (n, seg) in segs.iter().enumerate().skip(1) {
+            let out = format!("j{tn}_{n}");
+            match seg.xfade {
+                Some((kind, d)) => {
+                    let name = filters::xfade_name(kind).unwrap_or("fade");
+                    g.push(format!("[{acc}]tpad=stop_mode=clone:stop_duration={}[p{tn}_{n}]", secs(d)));
+                    g.push(format!("[p{tn}_{n}][{}]xfade=transition={name}:duration={}:offset={}[{out}]", seg.label, secs(d), secs(acc_len)));
+                }
+                None => g.push(format!("[{acc}][{}]concat=n=2:v=1:a=0[{out}]", seg.label)),
+            }
+            acc = out;
+            acc_len = acc_len + seg.dur;
+        }
+        let out = format!("L{tn}");
+        g.push(format!("[{base}][{acc}]overlay=format=auto:eof_action=pass,format=yuv420p[{out}]"));
+        base = out;
+    }
+
+    // Текст.
+    let font = font_file();
+    let mut ti = 0;
+    for t in p.tracks.iter().rev().filter(|t| t.kind == TrackKind::Text && !t.hidden) {
+        for c in t.clips.iter().filter(|c| c.start < total) {
+            let ClipKind::Text { text, style } = &c.kind else { continue };
+            let file = temp_dir.join(format!("er-text-{}-{}-{ti}.txt", std::process::id(), unique()));
+            std::fs::write(&file, text)?;
+            let path = filter_path(&file);
+            temp.0.push(file);
+            let mut dt = String::from("drawtext=");
+            if let Some(f) = &font {
+                dt += &format!("fontfile='{}':", filter_path(f));
+            }
+            dt += &format!(
+                "textfile='{path}':fontsize={:.0}:fontcolor={}:line_spacing={:.0}:x=(w-text_w)/2:y=h*{:.3}-text_h/2:enable='between(t,{},{})'",
+                style.size * h as f32 / 1080.0,
+                hex(style.color),
+                style.size * h as f32 / 1080.0 * 0.15,
+                style.y,
+                secs(c.start),
+                secs(c.end())
+            );
+            if style.outline {
+                dt += &format!(":borderw={:.0}:bordercolor=black", (3.0 * h as f32 / 1080.0).max(1.0));
+            }
+            if style.background {
+                dt += &format!(":box=1:boxcolor=black@0.55:boxborderw={:.0}", (14.0 * h as f32 / 1080.0).max(2.0));
+            }
+            let l = format!("vt{ti}");
+            g.push(format!("[{base}]{dt}[{l}]"));
+            base = l;
+            ti += 1;
+        }
+    }
+    Ok(base)
+}
+
+fn unique() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Аудіограф: усі звукові кліпи. Повертає мітку виходу.
+fn audio_graph(p: &Project, total: Time, inputs: &mut Inputs, g: &mut Vec<String>) -> String {
+    let mut asegs = vec![];
+    for t in p.tracks.iter().filter(|t| t.kind != TrackKind::Text && !t.muted) {
+        if t.kind == TrackKind::Video && t.hidden {
+            continue;
+        }
+        for c in t.clips.iter().filter(|c| c.start < total) {
             let ClipKind::Media { asset, source_in } = &c.kind else { continue };
             let Some(a) = p.asset(asset) else { continue };
-            if !a.has_audio || c.volume <= 0.0 || c.end() <= from {
+            if !a.has_audio || c.volume <= 0.0 {
                 continue;
             }
-            let i = inputs.idx(&a.path);
-            let mut chain = format!("[{i}:a]atrim=start={}:end={},asetpts=PTS-STARTPTS", secs(*source_in), secs(*source_in + c.source_len()));
+            let len = c.source_len();
+            let i = inputs.clip(&c.id, &a.path, *source_in, len);
+            let mut chain = format!("[{i}:a]atrim=end={},asetpts=PTS-STARTPTS", secs(len));
             let tempo = atempo_chain(c.speed);
             if !tempo.is_empty() {
                 chain += ",";
                 chain += &tempo;
             }
-            chain += &format!(",aresample=48000,aformat=channel_layouts=stereo,volume={:.3}", c.volume);
+            chain += &format!(",aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,volume={:.3}", c.volume);
             let fade_in = if c.fade_in > Time::ZERO { c.fade_in } else { c.transition_in.map(|t| t.duration).unwrap_or(Time::ZERO) };
             if fade_in > Time::ZERO {
                 chain += &format!(",afade=t=in:st=0:d={}", secs(fade_in));
@@ -116,154 +306,71 @@ fn audio_graph(p: &Project, from: Time, total: Time, inputs: &mut Inputs, graph:
             if c.fade_out > Time::ZERO {
                 chain += &format!(",afade=t=out:st={}:d={}", secs(c.duration - c.fade_out), secs(c.fade_out));
             }
-            // Кліп почався раніше за `from` — обрізаємо його початок, інакше затримуємо.
-            if c.start < from {
-                chain += &format!(",atrim=start={},asetpts=PTS-STARTPTS", secs(from - c.start));
-            } else {
-                let ms = ((c.start - from).secs() * 1000.0).round() as i64;
+            let ms = (c.start.secs() * 1000.0).round() as i64;
+            if ms > 0 {
                 chain += &format!(",adelay={ms}|{ms}");
             }
             let l = format!("a{}", asegs.len());
-            graph.push(format!("{chain}[{l}]"));
+            g.push(format!("{chain}[{l}]"));
             asegs.push(l);
         }
     }
-    let len = total - from;
     if asegs.is_empty() {
-        graph.push(format!("anullsrc=r=48000:cl=stereo,atrim=duration={}[aout]", secs(len)));
+        g.push(format!("anullsrc=r=48000:cl=stereo,atrim=duration={}[aout]", secs(total)));
     } else {
         let ins: String = asegs.iter().map(|l| format!("[{l}]")).collect();
-        graph.push(format!("{ins}amix=inputs={}:normalize=0:duration=longest,atrim=duration={}[aout]", asegs.len(), secs(len)));
+        g.push(format!("{ins}amix=inputs={}:normalize=0:duration=longest,apad,atrim=duration={}[aout]", asegs.len(), secs(total)));
     }
     "aout".into()
 }
 
-struct Seg {
-    label: String,
-    dur: Time,
-    transition: Option<(TransitionKind, Time)>,
-}
-
-pub fn plan(p: &Project, out: &Path, opt: &ExportOptions) -> Result<ExportPlan> {
-    let s = &p.settings;
-    let (w, h) = (s.width, s.height);
-    let fps = format!("{}/{}", s.fps_num, s.fps_den);
-    let total = p.duration();
+fn build(p: &Project, s: &Spec, video: bool, audio: bool, temp_dir: &Path) -> Result<Graph> {
+    let total = s.duration.unwrap_or_else(|| p.duration());
     if total <= Time::ZERO {
         bail!("таймлайн порожній");
     }
     let mut inputs = Inputs::default();
-    let mut graph: Vec<String> = vec![];
-    let mut temp_files = vec![];
+    let mut filters = vec![];
+    let mut temp = TempFiles::default();
+    let v = if video { video_graph(p, s, total, &mut inputs, &mut filters, temp_dir, &mut temp)? } else { String::new() };
+    let a = audio.then(|| audio_graph(p, total, &mut inputs, &mut filters));
+    Ok(Graph { inputs, filters, video: v, audio: a, duration: total, temp })
+}
 
-    // ---- Відео-сегменти.
-    let norm = format!("fps={fps},settb=AVTB,format=yuv420p");
-    let mut segs: Vec<Seg> = vec![];
-    let black = |d: Time, n: usize, graph: &mut Vec<String>| -> Seg {
-        let l = format!("vb{n}");
-        graph.push(format!("color=c=black:s={w}x{h}:r={fps}:d={},setsar=1,{norm}[{l}]", secs(d)));
-        Seg { label: l, dur: d, transition: None }
-    };
-    let mut cursor = Time::ZERO;
-    if let Some(t) = p.tracks.iter().find(|t| t.kind == TrackKind::Video && !t.hidden) {
-        let mut clips: Vec<_> = t.clips.iter().collect();
-        clips.sort_by_key(|c| c.start);
-        for c in clips {
-            let ClipKind::Media { asset, source_in } = &c.kind else { continue };
-            let Some(a) = p.asset(asset) else { continue };
-            if !a.has_video {
-                continue;
-            }
-            if c.start > cursor {
-                let n = segs.len();
-                segs.push(black(c.start - cursor, n, &mut graph));
-            }
-            let i = inputs.idx(&a.path);
-            let mut chain = format!(
-                "[{i}:v]trim=start={}:end={},setpts=(PTS-STARTPTS)/{:.5},{}",
-                secs(*source_in),
-                secs(*source_in + c.source_len()),
-                c.speed,
-                filters::clip_look(&c.framing, &c.effects, w, h)
-            );
-            if c.opacity < 0.999 {
-                chain += &format!(",colorchannelmixer=rr={o:.3}:gg={o:.3}:bb={o:.3}", o = c.opacity);
-            }
-            let mut transition = None;
-            if let Some(tr) = c.transition_in {
-                match filters::xfade_name(tr.kind) {
-                    Some(_) if !segs.is_empty() => transition = Some((tr.kind, tr.duration.min(c.duration))),
-                    _ => chain += &format!(",fade=t=in:st=0:d={}", secs(tr.duration)),
-                }
-            }
-            chain += &format!(",trim=duration={},{norm}", secs(c.duration));
-            let l = format!("v{}", segs.len());
-            graph.push(format!("{chain}[{l}]"));
-            segs.push(Seg { label: l, dur: c.duration, transition });
-            cursor = c.end();
+/// Фрагмент таймлайну `from..to`, зсунутий до нуля (для прев'ю з будь-якого місця).
+pub fn slice(p: &Project, from: Time, to: Time) -> Project {
+    let mut e = Editor::new(p.clone());
+    for t in &mut e.project.tracks {
+        t.locked = false;
+        for c in &mut t.clips {
+            c.locked = false;
         }
     }
-    if total > cursor {
-        let n = segs.len();
-        segs.push(black(total - cursor, n, &mut graph));
+    let end = p.duration().max(to) + Time::from_secs(1.0);
+    if to < p.duration() {
+        let _ = e.apply(Command::CutRange { track: None, start: to, end, ripple: false }, EditOrigin::User);
     }
-
-    // Склеювання: concat або xfade, де останній кадр попереднього фрагмента "заморожується"
-    // на час переходу, щоб загальна тривалість не змінювалась.
-    let mut acc = segs[0].label.clone();
-    let mut acc_len = segs[0].dur;
-    for (n, seg) in segs.iter().enumerate().skip(1) {
-        let out = format!("x{n}");
-        match seg.transition {
-            Some((kind, d)) => {
-                let name = filters::xfade_name(kind).unwrap_or("fade");
-                graph.push(format!("[{acc}]tpad=stop_mode=clone:stop_duration={}[p{n}]", secs(d)));
-                graph.push(format!("[p{n}][{}]xfade=transition={name}:duration={}:offset={}[{out}]", seg.label, secs(d), secs(acc_len)));
-            }
-            None => graph.push(format!("[{acc}][{}]concat=n=2:v=1:a=0[{out}]", seg.label)),
-        }
-        acc = out;
-        acc_len = acc_len + seg.dur;
+    if from > Time::ZERO {
+        let _ = e.apply(Command::CutRange { track: None, start: Time::ZERO, end: from, ripple: true }, EditOrigin::User);
     }
+    e.project
+}
 
-    // ---- Текст.
-    let mut vlast = acc;
-    let mut ti = 0;
-    for t in p.tracks.iter().filter(|t| t.kind == TrackKind::Text && !t.hidden) {
-        for c in &t.clips {
-            let ClipKind::Text { text, style } = &c.kind else { continue };
-            let file = opt.temp_dir.join(format!("er-text-{}-{ti}.txt", std::process::id()));
-            std::fs::write(&file, text)?;
-            let path = file.to_string_lossy().replace('\\', "/").replace(':', "\\:").replace('\'', "\\'");
-            temp_files.push(file);
-            let mut dt = format!(
-                "drawtext=textfile='{path}':fontsize={:.0}:fontcolor={}:x=(w-text_w)/2:y=h*{:.3}-text_h/2:enable='between(t,{},{})'",
-                style.size * h as f32 / 1080.0,
-                hex(style.color),
-                style.y,
-                secs(c.start),
-                secs(c.end())
-            );
-            if style.outline {
-                dt += ":borderw=3:bordercolor=black";
-            }
-            if style.background {
-                dt += ":box=1:boxcolor=black@0.55:boxborderw=12";
-            }
-            let l = format!("vt{ti}");
-            graph.push(format!("[{vlast}]{dt}[{l}]"));
-            vlast = l;
-            ti += 1;
-        }
+pub fn plan(p: &Project, out: &Path, opt: &ExportOptions) -> Result<ExportPlan> {
+    let mut s = Spec::of(p);
+    if let Some((w, h)) = opt.size {
+        s.width = w;
+        s.height = h;
     }
-
-    let alabel = audio_graph(p, Time::ZERO, total, &mut inputs, &mut graph);
-
+    if let Some((n, d)) = opt.fps {
+        s.fps_num = n;
+        s.fps_den = d;
+    }
+    let g = build(p, &s, true, true, &opt.temp_dir)?;
     let mut args: Vec<String> = vec!["-hide_banner".into(), "-y".into(), "-progress".into(), "pipe:1".into(), "-nostats".into()];
-    args.extend(inputs.args());
-    args.push("-filter_complex".into());
-    args.push(graph.join(";"));
-    args.extend(["-map".into(), format!("[{vlast}]"), "-map".into(), format!("[{alabel}]")]);
+    args.extend(g.inputs.args);
+    args.extend(["-filter_complex".into(), g.filters.join(";")]);
+    args.extend(["-map".into(), format!("[{}]", g.video), "-map".into(), format!("[{}]", g.audio.unwrap())]);
     let (vc, extra) = match opt.codec {
         Codec::H264 => ("libx264", vec!["-preset", "medium"]),
         Codec::H265 => ("libx265", vec!["-preset", "medium", "-tag:v", "hvc1"]),
@@ -271,9 +378,29 @@ pub fn plan(p: &Project, out: &Path, opt: &ExportOptions) -> Result<ExportPlan> 
     args.extend(["-c:v".into(), vc.into(), "-crf".into(), opt.crf.to_string(), "-pix_fmt".into(), "yuv420p".into()]);
     args.extend(extra.into_iter().map(String::from));
     args.extend(["-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-movflags".into(), "+faststart".into()]);
-    args.extend(["-t".into(), secs(total)]);
+    args.extend(["-t".into(), secs(g.duration)]);
     args.push(out.to_string_lossy().to_string());
-    Ok(ExportPlan { args, duration: total, temp_files })
+    Ok(ExportPlan { args, duration: g.duration, _temp: g.temp })
+}
+
+/// Відео для прев'ю: кадри RGBA `w`x`h` фрагмента `from..from+len` у stdout.
+/// Повертає аргументи ffmpeg, кількість кадрів і тимчасові файли (тримати до кінця процесу).
+pub struct PreviewJob {
+    pub args: Vec<String>,
+    pub frames: usize,
+    _temp: TempFiles,
+}
+
+pub fn preview_video(p: &Project, from: Time, len: Time, w: u32, h: u32, fps: f64) -> Result<PreviewJob> {
+    let sl = slice(p, from, from + len);
+    let spec = Spec { width: w, height: h, fps_num: (fps * 1000.0).round() as u32, fps_den: 1000, duration: Some(len) };
+    let g = build(&sl, &spec, true, false, &std::env::temp_dir())?;
+    let frames = ((len.secs() * fps).round() as usize).max(1);
+    let mut args: Vec<String> = vec!["-v".into(), "error".into()];
+    args.extend(g.inputs.args);
+    args.extend(["-filter_complex".into(), g.filters.join(";"), "-map".into(), format!("[{}]", g.video)]);
+    args.extend(["-frames:v".into(), frames.to_string(), "-f".into(), "rawvideo".into(), "-pix_fmt".into(), "rgba".into(), "-".into()]);
+    Ok(PreviewJob { args, frames, _temp: g.temp })
 }
 
 /// Аргументи ffmpeg для звуку прев'ю: зведення від моменту `from`, PCM s16le 48 кГц стерео в stdout.
@@ -282,17 +409,16 @@ pub fn audio_preview_args(p: &Project, from: Time) -> Option<Vec<String>> {
     if from >= total {
         return None;
     }
-    let mut inputs = Inputs::default();
-    let mut graph = vec![];
-    let out = audio_graph(p, from, total, &mut inputs, &mut graph);
+    let sl = slice(p, from, total);
+    let spec = Spec { duration: Some(total - from), ..Spec::of(p) };
+    let g = build(&sl, &spec, false, true, &std::env::temp_dir()).ok()?;
     let mut args: Vec<String> = vec!["-v".into(), "error".into()];
-    args.extend(inputs.args());
-    args.extend(["-filter_complex".into(), graph.join(";"), "-map".into(), format!("[{out}]")]);
+    args.extend(g.inputs.args);
+    args.extend(["-filter_complex".into(), g.filters.join(";"), "-map".into(), format!("[{}]", g.audio.unwrap())]);
     args.extend(["-f", "s16le", "-ar", "48000", "-ac", "2", "-"].map(String::from));
     Some(args)
 }
 
-/// Запускає експорт; `progress` отримує частку 0..1. Блокує потік.
 pub fn run(plan: &ExportPlan, mut progress: impl FnMut(f32)) -> Result<()> {
     let mut child = command(ffmpeg_bin())
         .args(&plan.args)
@@ -348,6 +474,10 @@ mod tests {
         (e, m)
     }
 
+    fn graph(args: &[String]) -> &String {
+        &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1]
+    }
+
     #[test]
     fn builds_filter_graph() {
         let (mut e, m) = project();
@@ -365,29 +495,33 @@ mod tests {
             .clone();
         e.apply(Command::SetTransition { clip: c2.clone(), transition: Some(Transition { kind: TransitionKind::SlideLeft, duration: Time::from_secs(0.5) }) }, EditOrigin::User).unwrap();
         e.apply(Command::SetFades { clip: c2, fade_in: Time::ZERO, fade_out: Time::from_secs(1.0) }, EditOrigin::User).unwrap();
-        let plan = plan(&e.project, Path::new("/tmp/out.mp4"), &ExportOptions::default()).unwrap();
-        let g = plan.args.iter().position(|a| a == "-filter_complex").map(|i| &plan.args[i + 1]).unwrap();
-        assert!(g.contains("color=c=black:s=1920x1080:r=30/1:d=1.0000"), "{g}");
-        assert!(g.contains("trim=start=2.0000:end=6.0000,setpts=(PTS-STARTPTS)/2.00000"), "{g}");
+        let plan = plan(&e.project, Path::new("/tmp/out.mp4"), &ExportOptions { size: Some((1280, 720)), ..Default::default() }).unwrap();
+        let g = graph(&plan.args);
+        assert!(plan.args.windows(2).any(|w| w[0] == "-ss" && w[1] == "2.0000"), "{:?}", plan.args);
+        assert!(g.contains("color=c=black:s=1280x720:r=30/1:d=5.0000"), "{g}");
+        assert!(g.contains("trim=end=4.0000,setpts=(PTS-STARTPTS)/2.00000"), "{g}");
         assert!(g.contains("xfade=transition=slideleft:duration=0.5000:offset=3.0000"), "{g}");
         assert!(g.contains("afade=t=out:st=1.0000:d=1.0000"), "{g}");
         assert!(g.contains("atempo=2.0"), "{g}");
         assert!(g.contains("adelay=1000|1000"), "{g}");
-        assert!(g.contains("drawtext=textfile="), "{g}");
+        assert!(g.contains("drawtext=fontfile="), "{g}");
+        assert!(g.contains("overlay=format=auto"), "{g}");
         assert_eq!(plan.duration, Time::from_secs(5.0));
     }
 
     #[test]
-    fn audio_preview_from_offset() {
+    fn slice_and_preview() {
         let (mut e, m) = project();
         let v = e.project.tracks[0].id.clone();
         e.apply(Command::AddClip { track: v.clone(), asset: m.clone(), source_in: Time::ZERO, source_out: Time::from_secs(4.0), start: None }, EditOrigin::User).unwrap();
         e.apply(Command::AddClip { track: v, asset: m, source_in: Time::ZERO, source_out: Time::from_secs(4.0), start: None }, EditOrigin::User).unwrap();
+        let s = slice(&e.project, Time::from_secs(3.0), Time::from_secs(5.0));
+        assert_eq!(s.duration(), Time::from_secs(2.0));
+        let job = preview_video(&e.project, Time::from_secs(3.0), Time::from_secs(2.0), 320, 180, 30.0).unwrap();
+        assert_eq!(job.frames, 60);
+        assert!(job.args.windows(2).any(|w| w[0] == "-ss" && w[1] == "3.0000"), "{:?}", job.args);
         let args = audio_preview_args(&e.project, Time::from_secs(2.0)).unwrap();
-        let g = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
-        assert!(g.contains("atrim=start=2.0000,asetpts"), "{g}");
-        assert!(g.contains("adelay=2000|2000"), "{g}");
-        assert!(g.contains("atrim=duration=6.0000[aout]"), "{g}");
+        assert!(graph(&args).contains("atrim=duration=6.0000[aout]"), "{}", graph(&args));
         assert!(audio_preview_args(&e.project, Time::from_secs(9.0)).is_none());
     }
 

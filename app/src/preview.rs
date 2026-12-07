@@ -1,209 +1,215 @@
-//! Прев'ю: окремий потік декодує кадри через ffmpeg, UI лише показує останній готовий.
+//! Прев'ю: кадри рендерить той самий граф ffmpeg, що й експорт (усі доріжки, переходи,
+//! ефекти, текст), тож у прев'ю видно рівно те, що потрапить у файл.
+//!
+//! - Пауза/перемотка: окремий потік рендерить один кадр під плейхедом (лише найсвіжіший запит).
+//! - Відтворення: потік рендерить таймлайн шматками по кілька секунд; наступний шматок
+//!   запускається заздалегідь, кадри йдуть через буфер, годинник стартує з першим кадром.
 
-use er_core::{ClipKind, Project, Time, TrackKind, TransitionKind};
-use er_media::filters::clip_look;
-use er_media::frames::{grab_frame_with, Frame, FrameStream};
-use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use eframe::egui;
+use er_core::{Project, Time};
+use er_media::frames::Frame;
+use std::io::Read;
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
-/// Що показати: файл, момент у джерелі, швидкість, ланцюжок кадрування й ефектів.
-#[derive(Clone, PartialEq)]
-pub struct Src {
-    pub path: PathBuf,
-    pub at: Time,
-    pub speed: f64,
-    pub look: String,
-}
+pub const FPS: f64 = 30.0;
+/// Довжина шматка відтворення.
+const CHUNK_SECS: f64 = 6.0;
+/// Кадрів у буфері відтворення (~1.5 с).
+const BUFFER: usize = 45;
 
-struct Req {
+struct ScrubReq {
     seq: u64,
-    source: Option<Src>,
-    sequential: bool,
-    /// Нерухомий останній кадр попереднього кліпа під час переходу.
-    under: Option<Src>,
+    project: Project,
+    at: Time,
 }
 
-/// Перехід, що зараз видно: вид, прогрес 0..1, чи є кадр "під" (інакше чорний).
-#[derive(Clone, Copy)]
-pub struct ActiveTransition {
-    pub kind: TransitionKind,
-    pub progress: f32,
-    pub has_under: bool,
+struct Playback {
+    stop: Arc<AtomicBool>,
+    rx: Receiver<Frame>,
+    from: Time,
+    started: Option<Instant>,
+    shown: usize,
+}
+
+impl Drop for Playback {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
 }
 
 pub struct Preview {
-    tx: Sender<Req>,
-    latest: Arc<Mutex<Option<(u64, Frame)>>>,
-    latest_under: Arc<Mutex<Option<Frame>>>,
-    pub under_texture: Option<eframe::egui::TextureHandle>,
-    pub transition: Option<ActiveTransition>,
-    /// Непрозорість поточного кліпа.
-    pub opacity: f32,
-    seq: u64,
-    shown: u64,
-    pub texture: Option<eframe::egui::TextureHandle>,
-    last_key: Option<(Option<(PathBuf, String)>, i64)>,
+    ctx: egui::Context,
     pub size: (u32, u32),
+    tx: Sender<ScrubReq>,
+    latest: Arc<Mutex<Option<(u64, Frame)>>>,
+    seq: u64,
+    shown_seq: u64,
+    last_key: Option<(u64, i64)>,
+    play: Option<Playback>,
+    pub texture: Option<egui::TextureHandle>,
+    pub error: Arc<Mutex<Option<String>>>,
 }
 
 impl Preview {
-    pub fn new(ctx: eframe::egui::Context, aspect: f32) -> Preview {
+    pub fn new(ctx: egui::Context, aspect: f32) -> Preview {
+        let size = size_for(aspect);
         let (tx, rx) = channel();
         let latest = Arc::new(Mutex::new(None));
-        let (width, height) = size_for(aspect);
-        let latest_under = Arc::new(Mutex::new(None));
-        let (l2, u2) = (latest.clone(), latest_under.clone());
-        std::thread::Builder::new().name("preview".into()).spawn(move || worker(rx, l2, u2, ctx, width, height)).unwrap();
-        Preview { tx, latest, latest_under, under_texture: None, transition: None, opacity: 1.0, seq: 0, shown: 0, texture: None, last_key: None, size: (width, height) }
+        let error = Arc::new(Mutex::new(None));
+        let (l2, c2, e2) = (latest.clone(), ctx.clone(), error.clone());
+        std::thread::Builder::new().name("preview-scrub".into()).spawn(move || scrub_worker(rx, l2, c2, e2, size)).unwrap();
+        Preview { ctx, size, tx, latest, seq: 0, shown_seq: 0, last_key: None, play: None, texture: None, error }
     }
 
-    /// Запитати кадр таймлайну в момент `at`. `playing = true` — послідовне декодування.
-    pub fn request(&mut self, p: &Project, at: Time, playing: bool) {
-        let (tr, under) = transition_at(p, at, self.size);
-        self.transition = tr;
-        self.opacity = clip_at(p, at).map(|c| c.opacity).unwrap_or(1.0);
-        let source = source_at(p, at, self.size);
-        let key = (source.as_ref().map(|s| (s.path.clone(), s.look.clone())), source.as_ref().map(|s| s.at.0 / 1_000_000).unwrap_or(-1));
-        if !playing && tr.is_none() && self.last_key.as_ref() == Some(&key) {
+    /// Кадр під плейхедом на паузі. `rev` — ревізія проєкту (зміни => перерендер).
+    pub fn scrub(&mut self, p: &Project, rev: u64, at: Time) {
+        let key = (rev, (at.secs() * FPS).round() as i64);
+        if self.last_key == Some(key) {
             return;
         }
         self.last_key = Some(key);
         self.seq += 1;
-        let _ = self.tx.send(Req { seq: self.seq, source, sequential: playing, under });
+        let _ = self.tx.send(ScrubReq { seq: self.seq, project: p.clone(), at });
     }
 
-    /// Примусово оновити кадр (наприклад, після зміни проєкту).
     pub fn invalidate(&mut self) {
         self.last_key = None;
     }
 
-    pub fn update_texture(&mut self, ctx: &eframe::egui::Context) {
-        if let Some(f) = self.latest_under.lock().unwrap().take() {
-            let img = eframe::egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba);
-            match &mut self.under_texture {
-                Some(t) => t.set(img, Default::default()),
-                None => self.under_texture = Some(ctx.load_texture("preview-under", img, Default::default())),
+    /// Почати відтворення з `from`.
+    pub fn play(&mut self, p: &Project, from: Time) {
+        self.stop();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ftx, frx) = sync_channel(BUFFER);
+        let (project, size, ctx, s2, err) = (p.clone(), self.size, self.ctx.clone(), stop.clone(), self.error.clone());
+        std::thread::Builder::new()
+            .name("preview-play".into())
+            .spawn(move || {
+                if let Err(e) = play_worker(project, from, size, ftx, s2, ctx) {
+                    *err.lock().unwrap() = Some(e);
+                }
+            })
+            .unwrap();
+        self.play = Some(Playback { stop, rx: frx, from, started: None, shown: 0 });
+    }
+
+    pub fn stop(&mut self) {
+        self.play = None;
+        self.last_key = None;
+    }
+
+    /// Чи вже йде відлік (перший кадр отримано). До цього звук тримаємо на паузі.
+    pub fn clock_started(&self) -> bool {
+        self.play.as_ref().map(|p| p.started.is_some()).unwrap_or(false)
+    }
+
+    /// Поточний час відтворення (або `None`, якщо не грає).
+    pub fn playback_time(&self) -> Option<Time> {
+        let p = self.play.as_ref()?;
+        Some(p.from + p.started.map(|s| Time::from_secs(s.elapsed().as_secs_f64())).unwrap_or(Time::ZERO))
+    }
+
+    /// Оновити текстуру: кадр відтворення за годинником або кадр перемотки.
+    pub fn update_texture(&mut self) {
+        let mut frame = None;
+        if let Some(p) = &mut self.play {
+            if p.started.is_none() {
+                if let Ok(f) = p.rx.try_recv() {
+                    p.started = Some(Instant::now());
+                    p.shown = 1;
+                    frame = Some(f);
+                }
+            } else {
+                let target = (p.started.unwrap().elapsed().as_secs_f64() * FPS) as usize + 1;
+                while p.shown < target {
+                    match p.rx.try_recv() {
+                        Ok(f) => {
+                            p.shown += 1;
+                            frame = Some(f);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        } else {
+            let mut g = self.latest.lock().unwrap();
+            if let Some((seq, f)) = g.take() {
+                if seq >= self.shown_seq {
+                    self.shown_seq = seq;
+                    frame = Some(f);
+                }
             }
         }
-        let mut guard = self.latest.lock().unwrap();
-        if let Some((seq, frame)) = guard.take() {
-            if seq >= self.shown {
-                self.shown = seq;
-                let img = eframe::egui::ColorImage::from_rgba_unmultiplied([frame.width as usize, frame.height as usize], &frame.rgba);
-                match &mut self.texture {
-                    Some(t) => t.set(img, Default::default()),
-                    None => self.texture = Some(ctx.load_texture("preview", img, Default::default())),
-                }
+        if let Some(f) = frame {
+            let img = egui::ColorImage::from_rgba_unmultiplied([f.width as usize, f.height as usize], &f.rgba);
+            match &mut self.texture {
+                Some(t) => t.set(img, egui::TextureOptions::LINEAR),
+                None => self.texture = Some(self.ctx.load_texture("preview", img, egui::TextureOptions::LINEAR)),
             }
         }
     }
 }
 
+/// Розмір кадру прев'ю: довша сторона 854 px.
 fn size_for(aspect: f32) -> (u32, u32) {
     if aspect >= 1.0 {
-        (640, ((640.0 / aspect) as u32) & !1)
+        (854, ((854.0 / aspect) as u32).max(2) & !1)
     } else {
-        (((640.0 * aspect) as u32) & !1, 640)
+        (((854.0 * aspect) as u32).max(2) & !1, 854)
     }
 }
 
-/// Відеокліп, який видно в момент `at` (верхня видима відеодоріжка).
-fn clip_at(p: &Project, at: Time) -> Option<&er_core::Clip> {
-    p.tracks
-        .iter()
-        .rev()
-        .filter(|t| t.kind == TrackKind::Video && !t.hidden)
-        .find_map(|tr| tr.clips.iter().find(|c| c.start <= at && c.end() > at && matches!(c.kind, ClipKind::Media { .. })))
+fn spawn_job(p: &Project, from: Time, len: Time, (w, h): (u32, u32)) -> Result<(Child, usize, er_media::export::PreviewJob), String> {
+    let job = er_media::export::preview_video(p, from, len, w, h, FPS).map_err(|e| format!("{e:#}"))?;
+    let child = er_media::command(er_media::ffmpeg_bin())
+        .args(&job.args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("не вдалося запустити ffmpeg: {e}"))?;
+    let n = job.frames;
+    Ok((child, n, job))
 }
 
-/// Перехід у момент `at` і кадр попереднього кліпа під ним (як в експорті: останній кадр заморожено).
-fn transition_at(p: &Project, at: Time, size: (u32, u32)) -> (Option<ActiveTransition>, Option<Src>) {
-    let Some(tr) = p.tracks.iter().find(|t| t.kind == TrackKind::Video && !t.hidden) else { return (None, None) };
-    let Some(c) = tr.clips.iter().find(|c| c.start <= at && c.end() > at) else { return (None, None) };
-    let Some(t) = c.transition_in else { return (None, None) };
-    if t.duration <= Time::ZERO || at - c.start >= t.duration {
-        return (None, None);
+fn read_frame(out: &mut impl Read, w: u32, h: u32) -> Option<Frame> {
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    out.read_exact(&mut buf).ok()?;
+    Some(Frame { width: w, height: h, rgba: buf })
+}
+
+fn stderr_tail(child: &mut Child) -> String {
+    let mut s = String::new();
+    if let Some(mut e) = child.stderr.take() {
+        let _ = e.read_to_string(&mut s);
     }
-    let progress = ((at - c.start).secs() / t.duration.secs()) as f32;
-    let frame = Time::from_secs(p.settings.fps_den as f64 / p.settings.fps_num as f64);
-    let prev = tr.clips.iter().filter(|o| o.id != c.id && o.end() <= c.start).max_by_key(|o| o.end());
-    let under = match (er_media::filters::xfade_name(t.kind), prev) {
-        (Some(_), Some(prev)) if c.start - prev.end() < frame => source_at(p, prev.end() - frame, size),
-        _ => None,
-    };
-    let kind = if er_media::filters::xfade_name(t.kind).is_some() && prev.is_none() { TransitionKind::FadeBlack } else { t.kind };
-    (Some(ActiveTransition { kind, progress, has_under: under.is_some() }), under)
+    s.lines().rev().take(3).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
-/// Який файл/момент видно в кадрі (верхня видима відеодоріжка).
-pub fn source_at(p: &Project, at: Time, (w, h): (u32, u32)) -> Option<Src> {
-    for tr in p.tracks.iter().rev().filter(|t| t.kind == TrackKind::Video && !t.hidden) {
-        if let Some(c) = tr.clips.iter().find(|c| c.start <= at && c.end() > at) {
-            if let ClipKind::Media { asset, source_in } = &c.kind {
-                let a = p.asset(asset)?;
-                if a.has_video {
-                    return Some(Src {
-                        path: PathBuf::from(&a.path),
-                        at: *source_in + (at - c.start).scale(c.speed),
-                        speed: c.speed,
-                        look: clip_look(&c.framing, &c.effects, w, h),
-                    });
-                }
-            }
-        }
-    }
-    None
-}
-
-fn worker(rx: Receiver<Req>, latest: Arc<Mutex<Option<(u64, Frame)>>>, latest_under: Arc<Mutex<Option<Frame>>>, ctx: eframe::egui::Context, w: u32, h: u32) {
-    let fps = 30.0;
-    let mut last_under: Option<Src> = None;
-    // Поточний потік: (файл, швидкість, позиція джерела наступного кадру).
-    let mut stream: Option<(PathBuf, String, f64, Time, FrameStream)> = None;
+fn scrub_worker(rx: Receiver<ScrubReq>, latest: Arc<Mutex<Option<(u64, Frame)>>>, ctx: egui::Context, err: Arc<Mutex<Option<String>>>, (w, h): (u32, u32)) {
     while let Ok(mut req) = rx.recv() {
-        // Беремо лише найсвіжіший запит.
         while let Ok(r) = rx.try_recv() {
             req = r;
         }
-        if req.under.is_some() && req.under != last_under {
-            let u = req.under.clone().unwrap();
-            if let Ok(f) = grab_frame_with(&u.path, u.at, w, h, Some(&u.look)) {
-                *latest_under.lock().unwrap() = Some(f);
-            }
-            last_under = req.under.clone();
-        }
-        let frame = match req.source {
-            None => {
-                stream = None;
-                Some(Frame::black(w, h))
-            }
-            Some(Src { path, at: src, speed, look }) => {
-                if req.sequential {
-                    let reuse = matches!(&stream, Some((p, l, s, pos, _)) if *p == path && *l == look && (*s - speed).abs() < 1e-6 && src >= *pos - Time::from_secs(0.05) && src - *pos < Time::from_secs(1.0));
-                    if !reuse {
-                        stream = FrameStream::open(&path, src, w, h, fps, speed, Some(&look)).ok().map(|s| (path.clone(), look.clone(), speed, src, s));
+        let frame = if req.project.duration() <= req.at {
+            Some(Frame::black(w, h))
+        } else {
+            match spawn_job(&req.project, req.at, Time::from_secs(1.0 / FPS), (w, h)) {
+                Ok((mut child, _, _job)) => {
+                    let f = child.stdout.as_mut().and_then(|o| read_frame(o, w, h));
+                    if f.is_none() {
+                        *err.lock().unwrap() = Some(stderr_tail(&mut child));
                     }
-                    let mut out = None;
-                    if let Some((_, _, sp, pos, s)) = &mut stream {
-                        let step = Time::from_secs(*sp / fps);
-                        loop {
-                            match s.next_frame() {
-                                Some(f) => {
-                                    *pos = *pos + step;
-                                    out = Some(f);
-                                    if *pos > src {
-                                        break;
-                                    }
-                                }
-                                None => break,
-                            }
-                        }
-                    }
-                    out
-                } else {
-                    stream = None;
-                    grab_frame_with(&path, src, w, h, Some(&look)).ok()
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    f
+                }
+                Err(e) => {
+                    *err.lock().unwrap() = Some(e);
+                    None
                 }
             }
         };
@@ -212,4 +218,66 @@ fn worker(rx: Receiver<Req>, latest: Arc<Mutex<Option<(u64, Frame)>>>, latest_un
             ctx.request_repaint();
         }
     }
+}
+
+fn play_worker(p: Project, from: Time, (w, h): (u32, u32), tx: std::sync::mpsc::SyncSender<Frame>, stop: Arc<AtomicBool>, ctx: egui::Context) -> Result<(), String> {
+    let end = p.duration();
+    let chunk = Time::from_secs(CHUNK_SECS);
+    let mut at = from;
+    let start_chunk = |at: Time| -> Result<Option<(Child, usize, er_media::export::PreviewJob)>, String> {
+        if at >= end {
+            return Ok(None);
+        }
+        let len = chunk.min(end - at);
+        spawn_job(&p, at, len, (w, h)).map(Some)
+    };
+    let mut current = start_chunk(at)?;
+    while let Some((mut child, frames, job)) = current.take() {
+        // Наступний шматок запускаємо одразу: поки читаємо цей, він уже готується.
+        let next_at = at + chunk;
+        let next = start_chunk(next_at);
+        let mut out = child.stdout.take().unwrap();
+        let mut got = 0;
+        while got < frames {
+            if stop.load(Ordering::SeqCst) {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Ok(Some((mut c, _, _))) = next {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                return Ok(());
+            }
+            match read_frame(&mut out, w, h) {
+                Some(f) => {
+                    got += 1;
+                    if tx.send(f).is_err() {
+                        let _ = child.kill();
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+                None => {
+                    let e = stderr_tail(&mut child);
+                    let _ = child.wait();
+                    if got == 0 && !e.is_empty() {
+                        return Err(e);
+                    }
+                    // Шматок вийшов коротшим — доповнюємо чорними кадрами, щоб не збити годинник.
+                    while got < frames {
+                        got += 1;
+                        if tx.send(Frame::black(w, h)).is_err() {
+                            break;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        let _ = child.wait();
+        drop(job);
+        at = next_at;
+        current = next?;
+    }
+    Ok(())
 }

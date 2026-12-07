@@ -15,7 +15,7 @@ pub fn framing(f: &Framing, w: u32, h: u32) -> String {
     let px = 0.5 + f.pan_x.clamp(-1.0, 1.0) * 0.5;
     let py = 0.5 + f.pan_y.clamp(-1.0, 1.0) * 0.5;
     format!(
-        "scale={sw}:{sh}:force_original_aspect_ratio={mode},setsar=1,pad='max(iw,{w})':'max(ih,{h})':(ow-iw)/2:(oh-ih)/2,crop={w}:{h}:(iw-{w})*{px:.4}:(ih-{h})*{py:.4}"
+        "scale={sw}:{sh}:force_original_aspect_ratio={mode}:force_divisible_by=2,setsar=1,format=yuva420p,pad='max(iw,{w})':'max(ih,{h})':(ow-iw)*{px:.4}:(oh-ih)*{py:.4}:color=black@0,crop={w}:{h}:(iw-{w})*{px:.4}:(ih-{h})*{py:.4}"
     )
 }
 
@@ -41,13 +41,12 @@ pub fn effect(e: &Effect, w: u32, h: u32) -> String {
 }
 
 /// Ланцюжок для відеокадрів кліпа (без trim/setpts): кадрування + ефекти.
+/// Кольорові ефекти — на кадрі джерела, потім кадрування (з прозорими полями), потім наїзд.
 pub fn clip_look(framing_: &Framing, effects: &[Effect], w: u32, h: u32) -> String {
-    let mut s = framing(framing_, w, h);
-    for e in effects {
-        s.push(',');
-        s.push_str(&effect(e, w, h));
-    }
-    s
+    let mut parts: Vec<String> = effects.iter().filter(|e| !matches!(e, Effect::Zoom { .. })).map(|e| effect(e, w, h)).collect();
+    parts.push(framing(framing_, w, h));
+    parts.extend(effects.iter().filter(|e| matches!(e, Effect::Zoom { .. })).map(|e| effect(e, w, h)));
+    parts.join(",")
 }
 
 /// Назва переходу для фільтра `xfade`. `None` — перехід робиться через `fade` з чорного.

@@ -224,6 +224,9 @@ pub struct Track {
     pub muted: bool,
     #[serde(default)]
     pub hidden: bool,
+    /// Заблокована доріжка: ні ти, ні агент не змінюєте її кліпи.
+    #[serde(default)]
+    pub locked: bool,
 }
 
 impl Track {
@@ -273,7 +276,7 @@ impl Project {
         };
         for (kind, name) in [(TrackKind::Video, "Відео 1"), (TrackKind::Audio, "Аудіо 1"), (TrackKind::Text, "Текст 1")] {
             let id = p.new_id("t");
-            p.tracks.push(Track { id, kind, name: name.into(), clips: vec![], muted: false, hidden: false });
+            p.tracks.push(Track { id, kind, name: name.into(), clips: vec![], muted: false, hidden: false, locked: false });
         }
         p
     }

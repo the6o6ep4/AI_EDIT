@@ -96,5 +96,22 @@ fn probe_analyze_export() {
     assert!(pcm.status.success(), "{}", String::from_utf8_lossy(&pcm.stderr));
     let secs = pcm.stdout.len() as f64 / (48000.0 * 4.0);
     assert!((secs - 4.0).abs() < 0.1, "{secs}");
+
+    // Друга відеодоріжка поверх: червоний квадрат (масштаб 0.5) у центрі над синім.
+    let mut e2 = Editor::new(Project::new("pip"));
+    e2.project.settings = Settings { width: 320, height: 240, fps_num: 30, fps_den: 1 };
+    let m2 = e2.apply(Command::ImportMedia { asset: probe::probe(&src).unwrap() }, EditOrigin::User).unwrap()[0].clone();
+    let v1 = e2.project.tracks[0].id.clone();
+    let v2 = e2.apply(Command::AddTrack { kind: TrackKind::Video, name: None, index: None }, EditOrigin::User).unwrap()[0].clone();
+    e2.apply(Command::AddClip { track: v1, asset: m2.clone(), source_in: Time::from_secs(3.5), source_out: Time::from_secs(5.5), start: None }, EditOrigin::User).unwrap();
+    let top = e2.apply(Command::AddClip { track: v2, asset: m2, source_in: Time::from_secs(0.5), source_out: Time::from_secs(1.5), start: Some(Time::from_secs(0.5)) }, EditOrigin::User).unwrap()[0].clone();
+    e2.apply(Command::SetFraming { clip: top, framing: Framing { mode: FitMode::Fit, zoom: 0.5, pan_x: 0.0, pan_y: 0.0 } }, EditOrigin::User).unwrap();
+    let job = export::preview_video(&e2.project, Time::from_secs(0.8), Time::from_secs(0.5), 160, 120, 30.0).unwrap();
+    let out = std::process::Command::new(ffmpeg_bin()).args(&job.args).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.stdout.len(), job.frames * 160 * 120 * 4);
+    let px = |x: usize, y: usize| out.stdout[(y * 160 + x) * 4..][..3].to_vec();
+    assert!(px(80, 60)[0] > 150 && px(80, 60)[2] < 80, "центр має бути червоним: {:?}", px(80, 60));
+    assert!(px(5, 5)[2] > 150 && px(5, 5)[0] < 80, "кут має бути синім: {:?}", px(5, 5));
     let _ = std::fs::remove_dir_all(&dir);
 }

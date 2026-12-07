@@ -131,7 +131,7 @@ impl EditRoomApp {
                     ui.separator();
                     for (kind, label) in [(TrackKind::Video, "Додати відеодоріжку"), (TrackKind::Audio, "Додати аудіодоріжку"), (TrackKind::Text, "Додати текстову доріжку")] {
                         if ui.button(label).clicked() {
-                            self.apply(Command::AddTrack { kind, name: None });
+                            self.apply(Command::AddTrack { kind, name: None, index: None });
                             ui.close();
                         }
                     }
@@ -868,84 +868,11 @@ impl EditRoomApp {
         let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
         let dur = self.editor.lock().unwrap().project.duration();
         if let Some(tex) = &self.preview.texture {
-            let alpha = self.preview.opacity.clamp(0.0, 1.0);
-            let tint = Color32::from_white_alpha((alpha * 255.0) as u8);
-            match self.preview.transition {
-                None => {
-                    painter.image(tex.id(), img, uv, tint);
-                }
-                Some(tr) => {
-                    let p = tr.progress.clamp(0.0, 1.0);
-                    let under = if tr.has_under { self.preview.under_texture.as_ref() } else { None };
-                    let w = img.width();
-                    match tr.kind {
-                        TransitionKind::SlideLeft | TransitionKind::SlideRight => {
-                            let dir = if tr.kind == TransitionKind::SlideLeft { -1.0 } else { 1.0 };
-                            if let Some(u) = under {
-                                painter.with_clip_rect(img).image(u.id(), img.translate(Vec2::new(dir * p * w, 0.0)), uv, Color32::WHITE);
-                            }
-                            painter.with_clip_rect(img).image(tex.id(), img.translate(Vec2::new(-dir * (1.0 - p) * w, 0.0)), uv, tint);
-                        }
-                        TransitionKind::Wipe => {
-                            if let Some(u) = under {
-                                painter.image(u.id(), img, uv, Color32::WHITE);
-                            }
-                            let x = img.right() - p * w;
-                            let part = Rect::from_min_max(Pos2::new(x, img.top()), img.right_bottom());
-                            painter.with_clip_rect(part).image(tex.id(), img, uv, tint);
-                        }
-                        TransitionKind::Zoom => {
-                            if let Some(u) = under {
-                                let z = img.expand2(img.size() * 0.5 * p);
-                                painter.with_clip_rect(img).image(u.id(), z, uv, Color32::from_white_alpha(((1.0 - p) * 255.0) as u8));
-                            }
-                            painter.image(tex.id(), img, uv, Color32::from_white_alpha((p * alpha * 255.0) as u8));
-                        }
-                        _ => {
-                            if let Some(u) = under {
-                                painter.image(u.id(), img, uv, Color32::WHITE);
-                            }
-                            painter.image(tex.id(), img, uv, Color32::from_white_alpha((p * alpha * 255.0) as u8));
-                        }
-                    }
-                }
-            }
+            painter.image(tex.id(), img, uv, Color32::WHITE);
         }
         if dur == Time::ZERO {
             painter.text(img.center() - Vec2::new(0.0, 14.0), egui::Align2::CENTER_CENTER, icon::FILM_STRIP, egui::FontId::proportional(36.0), theme::TEXT_FAINT);
             painter.text(img.center() + Vec2::new(0.0, 18.0), egui::Align2::CENTER_CENTER, "Імпортуй відео або попроси агента", egui::FontId::proportional(13.0), theme::TEXT_FAINT);
-        }
-
-        // Текстові кліпи поверх кадру (наближено до експорту).
-        {
-            let ed = self.editor.lock().unwrap();
-            let ph = ed.project.settings.height as f32;
-            let painter = ui.painter_at(img);
-            for tr in ed.project.tracks.iter().filter(|t| t.kind == TrackKind::Text && !t.hidden) {
-                for c in tr.clips.iter().filter(|c| c.start <= self.playhead && c.end() > self.playhead) {
-                    if let ClipKind::Text { text, style } = &c.kind {
-                        let font = egui::FontId::proportional((style.size * img.height() / ph).max(6.0));
-                        let pos = Pos2::new(img.center().x, img.top() + img.height() * style.y);
-                        let col = Color32::from_rgba_unmultiplied(style.color[0], style.color[1], style.color[2], style.color[3]);
-                        let galley = painter.layout(text.clone(), font.clone(), col, img.width() * 0.9);
-                        let r = egui::Align2::CENTER_CENTER.anchor_size(pos, galley.size());
-                        if style.background {
-                            painter.rect_filled(r.expand(img.height() * 0.012), CornerRadius::same(4), Color32::from_black_alpha(140));
-                        }
-                        if style.outline {
-                            let o = (img.height() / 360.0).max(1.0);
-                            for d in [Vec2::new(-o, 0.0), Vec2::new(o, 0.0), Vec2::new(0.0, -o), Vec2::new(0.0, o)] {
-                                let g = painter.layout(text.clone(), font.clone(), Color32::BLACK, img.width() * 0.9);
-                                painter.galley(r.min + d, g, Color32::BLACK);
-                            }
-                        }
-                        painter.galley(r.min, galley, col);
-                        if self.selected.as_deref() == Some(c.id.as_str()) {
-                            painter.rect_stroke(r.expand(4.0), CornerRadius::same(3), Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Outside);
-                        }
-                    }
-                }
-            }
         }
 
         // Транспорт.
@@ -1018,6 +945,12 @@ impl EditRoomApp {
         egui::Frame::new().fill(theme::PANEL).inner_margin(Margin::symmetric(10, 5)).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
+                for t in timeline::Tool::ALL {
+                    if toggle_icon(ui, self.timeline.tool == t, t.glyph(), t.label()).clicked() {
+                        self.timeline.tool = t;
+                    }
+                }
+                ui.separator();
                 let has_sel = self.selected.is_some();
                 if icon_button(ui, icon::SCISSORS, "Розрізати під плейхедом (S)").clicked() {
                     self.split_at_playhead();
@@ -1031,15 +964,15 @@ impl EditRoomApp {
                     }
                 });
                 ui.separator();
-                ui.menu_button(RichText::new(format!("{} Доріжка", icon::PLUS)), |ui| {
+                ui.menu_button(RichText::new(icon::PLUS).size(17.0), |ui| {
                     for (kind, g, label) in [(TrackKind::Video, icon::FILM_STRIP, "Відео"), (TrackKind::Audio, icon::MUSIC_NOTES, "Аудіо"), (TrackKind::Text, icon::TEXT_T, "Текст")] {
                         if ui.button(format!("{g}  {label}")).clicked() {
-                            self.apply(Command::AddTrack { kind, name: None });
+                            self.apply(Command::AddTrack { kind, name: None, index: None });
                             ui.close();
                         }
                     }
                 });
-                if ui.button(RichText::new(format!("{} Текст", icon::TEXT_T))).on_hover_text("Додати текст під плейхедом").clicked() {
+                if icon_button(ui, icon::TEXT_T, "Додати текст під плейхедом").clicked() {
                     self.add_text("Текст", TextStyle::default(), 3.0);
                 }
 
@@ -1092,19 +1025,63 @@ impl EditRoomApp {
                 timeline::Action::Trim { clip, start, end } => {
                     self.apply(Command::TrimClip { clip, start, end });
                 }
-                timeline::Action::ToggleMute(t) => {
-                    let mut ed = self.editor.lock().unwrap();
-                    if let Some(tr) = ed.project.track_mut(&t) {
-                        tr.muted = !tr.muted;
-                    }
-                    ed.revision += 1;
+                timeline::Action::TrackState { track, muted, hidden, locked } => {
+                    self.apply(Command::SetTrackState { track, muted, hidden, locked });
                 }
-                timeline::Action::ToggleHide(t) => {
-                    let mut ed = self.editor.lock().unwrap();
-                    if let Some(tr) = ed.project.track_mut(&t) {
-                        tr.hidden = !tr.hidden;
+                timeline::Action::SplitAt { clip, at } => {
+                    self.apply(Command::SplitClip { clip, at });
+                }
+                timeline::Action::Ripple { clip, start, end } => {
+                    self.apply(Command::RippleTrim { clip, start, end });
+                }
+                timeline::Action::Roll { clip, at } => {
+                    self.apply(Command::RollEdit { clip, at });
+                }
+                timeline::Action::Slip { clip, delta } => {
+                    self.apply(Command::Slip { clip, delta });
+                }
+                timeline::Action::Slide { clip, delta } => {
+                    self.apply(Command::Slide { clip, delta });
+                }
+                timeline::Action::Stretch { clip, start, end } => {
+                    self.apply(Command::RateStretch { clip, start, end });
+                }
+                timeline::Action::MoveToNewTrack { clip, start } => {
+                    let kind = {
+                        let p = &self.editor.lock().unwrap().project;
+                        p.find_clip(&clip).map(|(ti, _)| p.tracks[ti].kind)
+                    };
+                    if let Some(kind) = kind {
+                        let r = self.editor.lock().unwrap().apply(Command::AddTrack { kind, name: None, index: None }, EditOrigin::User);
+                        if let Some(t) = r.ok().and_then(|v| v.first().cloned()) {
+                            if !self.apply(Command::MoveClip { clip, track: Some(t.clone()), start }) {
+                                self.editor.lock().unwrap().undo();
+                            }
+                        }
                     }
-                    ed.revision += 1;
+                }
+                timeline::Action::DropNewTrack { asset, at } => {
+                    let video = self.editor.lock().unwrap().project.asset(&asset).map(|a| a.has_video).unwrap_or(false);
+                    let kind = if video { TrackKind::Video } else { TrackKind::Audio };
+                    let r = self.editor.lock().unwrap().apply(Command::AddTrack { kind, name: None, index: None }, EditOrigin::User);
+                    if let Some(t) = r.ok().and_then(|v| v.first().cloned()) {
+                        self.add_asset(&asset, Some(t), Some(at));
+                    }
+                }
+                timeline::Action::RenameTrack(t) => {
+                    let name = self.editor.lock().unwrap().project.track(&t).map(|t| t.name.clone()).unwrap_or_default();
+                    self.rename_track = Some((t, name));
+                }
+                timeline::Action::MoveTrack { track, index } => {
+                    self.apply(Command::MoveTrack { track, index });
+                }
+                timeline::Action::RemoveTrack(t) => {
+                    if self.apply(Command::RemoveTrack { track: t }) {
+                        self.toast("Доріжку видалено (Ctrl+Z — повернути)", false);
+                    }
+                }
+                timeline::Action::AddTrack(kind) => {
+                    self.apply(Command::AddTrack { kind, name: None, index: None });
                 }
                 timeline::Action::Drop { asset, track, at } => self.add_asset(&asset, Some(track), Some(at)),
                 timeline::Action::Split(clip) => {

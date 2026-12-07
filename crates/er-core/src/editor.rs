@@ -319,6 +319,79 @@ mod tests {
         assert!(e.apply(Command::RemoveEffect { clip: c, index: 3 }, EditOrigin::User).is_err());
     }
 
+    fn span(e: &Editor, id: &str) -> (f64, f64, f64) {
+        let c = e.project.clip(id).unwrap();
+        let si = match &c.kind {
+            ClipKind::Media { source_in, .. } => source_in.secs(),
+            _ => 0.0,
+        };
+        ((c.start.secs() * 100.0).round() / 100.0, (c.end().secs() * 100.0).round() / 100.0, (si * 100.0).round() / 100.0)
+    }
+
+    #[test]
+    fn editing_tools() {
+        let (mut e, m, v) = setup();
+        let a = add(&mut e, &m, &v, 0.0, 4.0); // 0..4
+        let b = add(&mut e, &m, &v, 5.0, 9.0); // 4..8
+        let c = add(&mut e, &m, &v, 10.0, 12.0); // 8..10
+        let u = EditOrigin::User;
+        let t = Time::from_secs;
+
+        // Ripple: кінець a на 3 с — b і c підтягуються.
+        e.apply(Command::RippleTrim { clip: a.clone(), start: None, end: Some(t(3.0)) }, u).unwrap();
+        assert_eq!(span(&e, &b), (3.0, 7.0, 5.0));
+        assert_eq!(span(&e, &c), (7.0, 9.0, 10.0));
+        // Ripple голови b: вміст з 6 с, b лишається на 3, далі все зсувається на -1.
+        e.apply(Command::RippleTrim { clip: b.clone(), start: Some(t(4.0)), end: None }, u).unwrap();
+        assert_eq!(span(&e, &b), (3.0, 6.0, 6.0));
+        assert_eq!(span(&e, &c), (6.0, 8.0, 10.0));
+
+        // Rolling: стик a|b з 3 на 3.5 — загальна тривалість та сама.
+        let total = e.project.duration();
+        e.apply(Command::RollEdit { clip: a.clone(), at: t(3.5) }, u).unwrap();
+        assert_eq!(span(&e, &a), (0.0, 3.5, 0.0));
+        assert_eq!(span(&e, &b), (3.5, 6.0, 6.5));
+        assert_eq!(e.project.duration(), total);
+
+        // Slip: інший фрагмент джерела, межі ті самі.
+        e.apply(Command::Slip { clip: c.clone(), delta: t(2.0) }, u).unwrap();
+        assert_eq!(span(&e, &c), (6.0, 8.0, 12.0));
+        assert!(e.apply(Command::Slip { clip: c.clone(), delta: t(10.0) }, u).is_err());
+
+        // Slide: b вправо на 0.5 — a довшає, c коротшає.
+        e.apply(Command::Slide { clip: b.clone(), delta: t(0.5) }, u).unwrap();
+        assert_eq!(span(&e, &a), (0.0, 4.0, 0.0));
+        assert_eq!(span(&e, &b), (4.0, 6.5, 6.5));
+        assert_eq!(span(&e, &c), (6.5, 8.0, 12.5));
+        assert_eq!(e.project.duration(), total);
+
+        // Rate stretch: c (1.5 с вмісту) розтягуємо до 3 с => 0.5x.
+        e.apply(Command::RateStretch { clip: c.clone(), start: None, end: Some(t(9.5)) }, u).unwrap();
+        assert!((e.project.clip(&c).unwrap().speed - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tracks_are_dynamic() {
+        let (mut e, m, v) = setup();
+        let u = EditOrigin::User;
+        let v2 = e.apply(Command::AddTrack { kind: TrackKind::Video, name: None, index: None }, u).unwrap()[0].clone();
+        // Нова відеодоріжка — над старою.
+        let vi = |e: &Editor, id: &str| e.project.tracks.iter().position(|t| t.id == id).unwrap();
+        assert!(vi(&e, &v2) < vi(&e, &v));
+        assert_eq!(e.project.track(&v2).unwrap().name, "Відео 2");
+        e.apply(Command::RenameTrack { track: v2.clone(), name: "Накладка".into() }, u).unwrap();
+        e.apply(Command::MoveTrack { track: v2.clone(), index: 5 }, u).unwrap();
+        assert_eq!(e.project.tracks.last().unwrap().id, v2);
+        let c = add(&mut e, &m, &v, 0.0, 2.0);
+        e.apply(Command::SetTrackState { track: v.clone(), muted: None, hidden: None, locked: Some(true) }, u).unwrap();
+        assert!(e.apply(Command::SplitClip { clip: c.clone(), at: Time::from_secs(1.0) }, u).is_err());
+        assert!(e.apply(Command::SetVolume { clip: c, volume: 0.5 }, u).is_err());
+        e.apply(Command::RemoveTrack { track: v2.clone() }, u).unwrap();
+        assert!(e.project.track(&v2).is_none());
+        e.undo();
+        assert!(e.project.track(&v2).is_some());
+    }
+
     #[test]
     fn json_roundtrip() {
         let (mut e, m, v) = setup();
