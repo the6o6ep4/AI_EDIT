@@ -1,0 +1,64 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Version
+        id: ver
+        shell: bash
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          [[ "$GITHUB_REF_TYPE" == "tag" ]] || v="0.0.0-dev"
+          echo "v=$v" >> "$GITHUB_OUTPUT"
+      - run: cargo build --release -p edit-room
+      - name: FFmpeg
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg-tmp
+          $bin = Get-ChildItem -Recurse ffmpeg-tmp -Filter ffmpeg.exe | Select-Object -First 1
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item $bin.FullName dist\
+          Copy-Item (Join-Path $bin.DirectoryName "ffprobe.exe") dist\
+          $lic = Get-ChildItem -Recurse ffmpeg-tmp -Filter LICENSE.txt | Select-Object -First 1
+          if ($lic) { Copy-Item $lic.FullName dist\FFMPEG-LICENSE.txt } else { "FFmpeg (GPL) https://ffmpeg.org/legal.html" | Out-File dist\FFMPEG-LICENSE.txt }
+          Copy-Item target\release\edit-room.exe dist\
+          Copy-Item README.md dist\
+          .\dist\ffmpeg.exe -version | Select-Object -First 1
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) { choco install innosetup -y --no-progress }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=${{ steps.ver.outputs.v }}" "/DSourceDir=..\dist" installer\edit-room.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path dist\* -DestinationPath "out\EditRoom-${{ steps.ver.outputs.v }}-windows-portable.zip"
+          Get-ChildItem out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EditRoom-windows
+          path: out/*
+      - name: GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          body: |
+            Інсталятор для Windows 10/11 (64-біт). FFmpeg уже всередині, нічого окремо ставити не треба.
+
+            1. Завантаж `EditRoom-Setup-*.exe` і запусти.
+            2. Якщо Windows покаже «Windows захистив ваш ПК», натисни «Докладніше» → «Усе одно запустити» (програма поки не підписана сертифікатом).
+            3. Відкрий Edit Room → ⚙ Налаштування → встав API-ключ Anthropic.
+
+            Портативна версія без установки: `*-windows-portable.zip` (розпакуй і запусти `edit-room.exe`).
