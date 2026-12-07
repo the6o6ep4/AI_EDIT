@@ -713,7 +713,7 @@ impl TimelineState {
                 while x < strip.right() {
                     if x + tile_w >= clip_view.left() && x <= clip_view.right() {
                         let t_clip = Time::from_secs(((x - r.left()) / self.zoom) as f64);
-                        let src = source_in + t_clip.scale(c.speed);
+                        let src = source_in + c.src_at(t_clip);
                         if let Some(tex) = cache.thumb_at(&a.path, src) {
                             let tile = Rect::from_min_size(Pos2::new(x, strip.top()), Vec2::new(tile_w, th));
                             painter.with_clip_rect(strip.intersect(clip_view)).image(tex.id(), tile, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::from_white_alpha(230));
@@ -729,27 +729,30 @@ impl TimelineState {
         if let Some(a) = asset.filter(|a| a.has_audio) {
             if let Some(w) = cache.wave(&a.path) {
                 let mid = wave_rect.center().y;
-                let amp = wave_rect.height() * 0.48 * c.volume.clamp(0.0, 1.5);
+                let amp = wave_rect.height() * 0.48;
+                let vol_anim = c.is_animated(er_core::Param::Volume);
                 let col = if kind == TrackKind::Audio { Color32::from_rgb(150, 240, 210) } else { Color32::from_rgb(170, 200, 255) };
                 let x_from = wave_rect.left().max(clip_view.left());
                 let x_to = wave_rect.right().min(clip_view.right());
                 let mut x = x_from;
                 while x < x_to {
                     let t_clip = ((x - r.left()) / self.zoom) as f64;
-                    let src = source_in.secs() + t_clip * c.speed;
+                    let tc = Time::from_secs(t_clip);
+                    let src = (source_in + c.src_at(tc)).secs();
+                    let src2 = (source_in + c.src_at(Time::from_secs(t_clip + 2.0 / self.zoom as f64))).secs();
                     let i0 = (src * WAVE_PER_SEC as f64) as usize;
-                    let i1 = (((src + c.speed / self.zoom as f64 * 2.0) * WAVE_PER_SEC as f64) as usize).max(i0 + 1);
+                    let i1 = ((src2 * WAVE_PER_SEC as f64) as usize).max(i0 + 1);
+                    let vol = if vol_anim { c.value_at(er_core::Param::Volume, tc) } else { c.volume };
                     let v = w.get(i0..i1.min(w.len())).map(|s| s.iter().cloned().fold(0.0f32, f32::max)).unwrap_or(0.0);
                     // Згасання.
-                    let tc = Time::from_secs(t_clip);
-                    let mut g = 1.0f32;
+                    let mut g = vol.clamp(0.0, 1.5);
                     if c.fade_in > Time::ZERO && tc < c.fade_in {
-                        g = (tc.secs() / c.fade_in.secs()) as f32;
+                        g *= (tc.secs() / c.fade_in.secs()) as f32;
                     }
                     if c.fade_out > Time::ZERO && tc > c.duration - c.fade_out {
-                        g = g.min(((c.duration - tc).secs() / c.fade_out.secs()) as f32);
+                        g *= ((c.duration - tc).secs() / c.fade_out.secs()) as f32;
                     }
-                    let hgt = (v.sqrt() * amp * g.clamp(0.0, 1.0)).max(0.5);
+                    let hgt = (v.sqrt() * amp * g.clamp(0.0, 1.5)).max(0.5);
                     painter.line_segment([Pos2::new(x, mid - hgt), Pos2::new(x, mid + hgt)], Stroke::new(1.0, col.gamma_multiply(0.85)));
                     x += 2.0;
                 }
@@ -778,12 +781,33 @@ impl TimelineState {
             }
         }
 
+        // Ключові кадри: ромбики внизу кліпа.
+        if !c.keys.is_empty() {
+            let y = r.bottom() - 6.0;
+            let mut seen: Vec<Time> = vec![];
+            for k in c.keys.values().flatten() {
+                if k.at < Time::ZERO || k.at > c.duration || seen.iter().any(|t| (*t - k.at).0.abs() < er_core::TICKS_PER_SEC / 100) {
+                    continue;
+                }
+                seen.push(k.at);
+                let x = r.left() + k.at.secs() as f32 * self.zoom;
+                if x < clip_view.left() || x > clip_view.right() {
+                    continue;
+                }
+                let d = 4.0;
+                let pts = vec![Pos2::new(x, y - d), Pos2::new(x + d, y), Pos2::new(x, y + d), Pos2::new(x - d, y)];
+                painter.add(Shape::convex_polygon(pts, theme::ACCENT, Stroke::new(1.0, Color32::from_black_alpha(160))));
+            }
+        }
+
         // Підпис у темній «пігулці».
         let mut label = match &c.kind {
             ClipKind::Media { .. } => asset.map(|a| a.name.clone()).unwrap_or_else(|| "?".into()),
             ClipKind::Text { text, .. } => format!("{}  {}", icon::TEXT_T, text.replace('\n', " ")),
         };
-        if (c.speed - 1.0).abs() > 1e-6 {
+        if !c.speed_curve.is_empty() {
+            label = format!("{} крива  {label}", icon::CHART_LINE);
+        } else if (c.speed - 1.0).abs() > 1e-6 {
             label = format!("{}{:.2}x  {label}", icon::GAUGE, c.speed);
         }
         if !c.effects.is_empty() {

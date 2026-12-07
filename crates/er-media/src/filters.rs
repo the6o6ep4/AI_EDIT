@@ -1,7 +1,7 @@
 //! Фільтри FFmpeg, спільні для прев'ю та експорту: кадрування, ефекти, кольори.
 //! Одні й ті самі рядки фільтрів використовуються в обох місцях, тому прев'ю збігається з результатом.
 
-use er_core::{Effect, FitMode, Framing, Time, TransitionKind};
+use er_core::{Clip, Ease, Effect, FitMode, Framing, Key, Param, Time, TransitionKind};
 
 /// Вписує/заповнює кадр `w`x`h` з урахуванням масштабу і зсуву.
 pub fn framing(f: &Framing, w: u32, h: u32) -> String {
@@ -62,6 +62,66 @@ pub fn xfade_name(k: TransitionKind) -> Option<&'static str> {
     }
 }
 
+/// Вираз ffmpeg для анімації: значення ключів як функція змінної `var` (секунди, локальний час).
+pub fn key_expr(keys: &[Key], var: &str) -> String {
+    let n = |v: f64| format!("({v:.5})");
+    let Some(last) = keys.last() else { return "0".into() };
+    let mut e = n(last.value as f64);
+    for i in (0..keys.len().saturating_sub(1)).rev() {
+        let (a, b) = (keys[i], keys[i + 1]);
+        let d = (b.at - a.at).secs().max(1e-6);
+        let u = format!("(({var}-{})/{d:.5})", n(a.at.secs()));
+        let dv = b.value as f64 - a.value as f64;
+        let seg = match a.ease {
+            Ease::Linear => format!("{}+{}*{u}", n(a.value as f64), n(dv)),
+            Ease::Smooth => format!("{}+{}*{u}*{u}*(3-2*{u})", n(a.value as f64), n(dv)),
+            Ease::Hold => n(a.value as f64),
+        };
+        e = format!("if(lt({var},{}),{seg},{e})", n(b.at.secs()));
+    }
+    let first = keys[0];
+    format!("if(lt({var},{}),{},{e})", n(first.at.secs()), n(first.value as f64))
+}
+
+/// Значення параметра кліпа як вираз (анімація) або стала.
+pub fn param_expr(c: &Clip, p: Param, var: &str) -> String {
+    match c.keys.get(&p).filter(|k| !k.is_empty()) {
+        Some(k) => key_expr(k, var),
+        None => format!("({:.5})", c.static_value(p)),
+    }
+}
+
+/// Для кривої швидкості: локальний час виходу як функція часу джерела `var` (секунди від початку кліпа).
+pub fn speed_curve_pts(c: &Clip, var: &str) -> String {
+    let curve = &c.speed_curve;
+    let d = c.duration.secs();
+    if curve.len() < 2 || d <= 0.0 {
+        return format!("{var}/{:.6}", c.speed);
+    }
+    let mut segs = vec![];
+    for w in curve.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let (ua, ub) = (d * a.pos as f64, d * b.pos as f64);
+        let sa = d * er_core::keys::curve_integral(curve, a.pos as f64);
+        let sb = d * er_core::keys::curve_integral(curve, b.pos as f64);
+        let (va, vb) = (a.speed as f64, b.speed as f64);
+        let du = (ub - ua).max(1e-9);
+        let k = (vb - va) / du;
+        let x = format!("({var}-{sa:.6})");
+        let u = if k.abs() < 1e-6 {
+            format!("{ua:.6}+{x}/{va:.6}")
+        } else {
+            format!("{ua:.6}+(sqrt(max(0,{:.6}+{:.6}*{x}))-{va:.6})/({k:.6})", va * va, 2.0 * k)
+        };
+        segs.push((sb, u));
+    }
+    let mut e = segs.last().unwrap().1.clone();
+    for (sb, u) in segs.iter().rev().skip(1) {
+        e = format!("if(lt({var},{sb:.6}),{u},{e})");
+    }
+    e
+}
+
 pub fn secs(t: Time) -> String {
     format!("{:.4}", t.secs())
 }
@@ -69,6 +129,13 @@ pub fn secs(t: Time) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_expression() {
+        let k = |t: f64, v: f32| Key { at: Time::from_secs(t), value: v, ease: Ease::Linear };
+        let e = key_expr(&[k(1.0, 0.0), k(3.0, 1.0)], "t");
+        assert_eq!(e, "if(lt(t,(1.00000)),(0.00000),if(lt(t,(3.00000)),(0.00000)+(1.00000)*((t-(1.00000))/2.00000),(1.00000)))");
+    }
 
     #[test]
     fn framing_filter() {

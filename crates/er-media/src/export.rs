@@ -9,7 +9,7 @@
 use crate::filters::{self, secs};
 use crate::{command, ffmpeg_bin};
 use anyhow::{bail, Context, Result};
-use er_core::{ClipKind, Command, EditOrigin, Editor, Project, Time, TrackKind, TransitionKind};
+use er_core::{Clip, ClipKind, Command, EditOrigin, Editor, Param, Project, Time, TrackKind, TransitionKind};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -189,9 +189,32 @@ fn video_graph(p: &Project, s: &Spec, total: Time, inputs: &mut Inputs, g: &mut 
             }
             let len = c.source_len();
             let i = inputs.clip(&c.id, &a.path, source_in, len);
-            let mut chain = format!("[{i}:v]trim=end={},setpts=(PTS-STARTPTS)/{:.5},{}", secs(len), c.speed, filters::clip_look(&c.framing, &c.effects, w, h));
+            let pts = if c.speed_curve.is_empty() {
+                format!("(PTS-STARTPTS)/{:.5}", c.speed)
+            } else {
+                format!("'({})/TB'", filters::speed_curve_pts(c, "(T-STARTT)"))
+            };
+            let mut chain = format!("[{i}:v]trim=end={},setpts={pts},{}", secs(len), filters::clip_look(&c.framing, &c.effects, w, h));
             chain += ",format=yuva420p";
-            if c.opacity < 0.999 {
+            if c.has_transform() {
+                let l = format!("tf{tn}_{}", segs.len());
+                chain += &transform_filters(c, w, h);
+                g.push(format!("{chain}[{l}]"));
+                g.push(format!("color=c=black@0.0:s={w}x{h}:r={fps}:d={},format=yuva420p[{l}c]", secs(c.duration + Time::from_secs(0.2))));
+                chain = format!(
+                    "[{l}c][{l}]overlay=x='(W-w)/2+{}*W':y='(H-h)/2+{}*H':format=auto:eof_action=pass,format=yuva420p",
+                    filters::param_expr(c, Param::X, "t"),
+                    filters::param_expr(c, Param::Y, "t")
+                );
+            }
+            if c.is_animated(Param::Opacity) {
+                // Анімована непрозорість: sendcmd щокадру передає значення у свій colorchannelmixer.
+                let name = format!("colorchannelmixer@op{}", unique());
+                let file = temp_dir.join(format!("er-cmd-{}-{}.txt", std::process::id(), unique()));
+                std::fs::write(&file, format!("0.0-100000.0 [expr] {name} aa '{}';\n", filters::param_expr(c, Param::Opacity, "T")))?;
+                chain += &format!(",sendcmd=f='{}',{name}=aa=1", filter_path(&file));
+                temp.0.push(file);
+            } else if c.opacity < 0.999 {
                 chain += &format!(",colorchannelmixer=aa={:.3}", c.opacity.max(0.0));
             }
             let mut xfade = None;
@@ -244,18 +267,24 @@ fn video_graph(p: &Project, s: &Spec, total: Time, inputs: &mut Inputs, g: &mut 
             let path = filter_path(&file);
             temp.0.push(file);
             let mut dt = String::from("drawtext=");
+            let local = format!("(t-{})", secs(c.start));
             if let Some(f) = &font {
                 dt += &format!("fontfile='{}':", filter_path(f));
             }
             dt += &format!(
-                "textfile='{path}':fontsize={:.0}:fontcolor={}:line_spacing={:.0}:x=(w-text_w)/2:y=h*{:.3}-text_h/2:enable='between(t,{},{})'",
+                "textfile='{path}':fontsize={:.0}:fontcolor={}:line_spacing={:.0}:x='(w-text_w)/2+{}*w':y='h*{:.3}-text_h/2+{}*h':enable='between(t,{},{})'",
                 style.size * h as f32 / 1080.0,
                 hex(style.color),
                 style.size * h as f32 / 1080.0 * 0.15,
+                filters::param_expr(c, Param::X, &local),
                 style.y,
+                filters::param_expr(c, Param::Y, &local),
                 secs(c.start),
                 secs(c.end())
             );
+            if c.is_animated(Param::Opacity) || c.opacity < 0.999 {
+                dt += &format!(":alpha='max(0,min(1,{}))'", filters::param_expr(c, Param::Opacity, &local));
+            }
             if style.outline {
                 dt += &format!(":borderw={:.0}:bordercolor=black", (3.0 * h as f32 / 1080.0).max(1.0));
             }
@@ -269,6 +298,24 @@ fn video_graph(p: &Project, s: &Spec, total: Time, inputs: &mut Inputs, g: &mut 
         }
     }
     Ok(base)
+}
+
+/// Поворот і масштаб кліпа (позиція — в overlay). Поворот робиться на полотні-діагоналі,
+/// щоб кути не обрізались, масштаб — щокадрово.
+fn transform_filters(c: &Clip, w: u32, h: u32) -> String {
+    let mut f = String::new();
+    let rotated = c.is_animated(Param::Rotation) || c.transform.rotation.abs() > 0.01;
+    let (mut bw, mut bh) = (w, h);
+    if rotated {
+        let diag = (((w as f64).hypot(h as f64)).ceil() as u32 + 1) & !1;
+        f += &format!(",rotate=a='{}*PI/180':ow={diag}:oh={diag}:c=black@0", filters::param_expr(c, Param::Rotation, "t"));
+        (bw, bh) = (diag, diag);
+    }
+    if c.is_animated(Param::Scale) || (c.transform.scale - 1.0).abs() > 0.001 {
+        let s = filters::param_expr(c, Param::Scale, "t");
+        f += &format!(",scale=w='max(2,trunc({bw}*{s}/2)*2)':h='max(2,trunc({bh}*{s}/2)*2)':eval=frame");
+    }
+    f
 }
 
 fn unique() -> u64 {
@@ -287,18 +334,43 @@ fn audio_graph(p: &Project, total: Time, inputs: &mut Inputs, g: &mut Vec<String
         for c in t.clips.iter().filter(|c| c.start < total) {
             let ClipKind::Media { asset, source_in } = &c.kind else { continue };
             let Some(a) = p.asset(asset) else { continue };
-            if !a.has_audio || c.volume <= 0.0 {
+            if !a.has_audio || (c.volume <= 0.0 && !c.is_animated(Param::Volume)) {
                 continue;
             }
             let len = c.source_len();
             let i = inputs.clip(&c.id, &a.path, *source_in, len);
-            let mut chain = format!("[{i}:a]atrim=end={},asetpts=PTS-STARTPTS", secs(len));
-            let tempo = atempo_chain(c.speed);
-            if !tempo.is_empty() {
-                chain += ",";
-                chain += &tempo;
+            let mut chain = if c.speed_curve.is_empty() {
+                let mut chain = format!("[{i}:a]atrim=end={},asetpts=PTS-STARTPTS", secs(len));
+                let tempo = atempo_chain(c.speed);
+                if !tempo.is_empty() {
+                    chain += ",";
+                    chain += &tempo;
+                }
+                chain
+            } else {
+                // Крива швидкості: звук шматками зі сталим темпом кожен.
+                let n = ((c.duration.secs() / 0.25).ceil() as usize).clamp(2, 48);
+                let k = asegs.len();
+                let outs: String = (0..n).map(|j| format!("[as{k}_{j}]")).collect();
+                g.push(format!("[{i}:a]aresample=48000,asplit={n}{outs}"));
+                let mut parts = String::new();
+                for j in 0..n {
+                    let ua = c.duration.scale(j as f64 / n as f64);
+                    let ub = c.duration.scale((j + 1) as f64 / n as f64);
+                    let (sa, sb) = (c.src_at(ua), c.src_at(ub));
+                    let tempo = atempo_chain((sb - sa).secs() / (ub - ua).secs().max(1e-6));
+                    let tempo = if tempo.is_empty() { String::new() } else { format!(",{tempo}") };
+                    g.push(format!("[as{k}_{j}]atrim=start={}:end={},asetpts=PTS-STARTPTS{tempo}[ac{k}_{j}]", secs(sa), secs(sb)));
+                    parts += &format!("[ac{k}_{j}]");
+                }
+                format!("{parts}concat=n={n}:v=0:a=1")
+            };
+            chain += ",aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo";
+            if c.is_animated(Param::Volume) {
+                chain += &format!(",volume=volume='max(0,{})':eval=frame", filters::param_expr(c, Param::Volume, "t"));
+            } else {
+                chain += &format!(",volume={:.3}", c.volume);
             }
-            chain += &format!(",aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo,volume={:.3}", c.volume);
             let fade_in = if c.fade_in > Time::ZERO { c.fade_in } else { c.transition_in.map(|t| t.duration).unwrap_or(Time::ZERO) };
             if fade_in > Time::ZERO {
                 chain += &format!(",afade=t=in:st=0:d={}", secs(fade_in));

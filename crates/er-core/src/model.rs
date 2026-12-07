@@ -1,5 +1,6 @@
 //! Модель проєкту: медіа, доріжки, кліпи. Серіалізується в JSON (`*.erproj`).
 
+use crate::keys::{Keyframes, SpeedPoint, Transform};
 use crate::time::Time;
 use serde::{Deserialize, Serialize};
 
@@ -187,6 +188,15 @@ pub struct Clip {
     pub fade_out: Time,
     #[serde(default)]
     pub framing: Framing,
+    /// Зсув, масштаб і поворот поверх кадрування.
+    #[serde(default, skip_serializing_if = "Transform::is_default")]
+    pub transform: Transform,
+    /// Ключові кадри параметрів.
+    #[serde(default, skip_serializing_if = "Keyframes::is_empty")]
+    pub keys: Keyframes,
+    /// Крива швидкості (порожня — стала швидкість `speed`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub speed_curve: Vec<SpeedPoint>,
 }
 
 impl Clip {

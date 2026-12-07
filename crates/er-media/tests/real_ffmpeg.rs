@@ -115,3 +115,64 @@ fn probe_analyze_export() {
     assert!(px(5, 5)[2] > 150 && px(5, 5)[0] < 80, "кут має бути синім: {:?}", px(5, 5));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Кадри прев'ю як RGBA.
+fn render(p: &Project, from: f64, len: f64, w: usize, h: usize) -> Vec<Vec<u8>> {
+    let job = export::preview_video(p, Time::from_secs(from), Time::from_secs(len), w as u32, h as u32, 30.0).unwrap();
+    let out = std::process::Command::new(ffmpeg_bin()).args(&job.args).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    out.stdout.chunks(w * h * 4).map(|c| c.to_vec()).collect()
+}
+
+#[test]
+fn keyframes_render() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("er-kf-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = make_sample(&dir);
+    let u = EditOrigin::User;
+    let t = Time::from_secs;
+    let mut e = Editor::new(Project::new("kf"));
+    e.project.settings = Settings { width: 320, height: 240, fps_num: 30, fps_den: 1 };
+    let m = e.apply(Command::ImportMedia { asset: probe::probe(&src).unwrap() }, u).unwrap()[0].clone();
+    let v1 = e.project.tracks[0].id.clone();
+    let v2 = e.apply(Command::AddTrack { kind: TrackKind::Video, name: None, index: None }, u).unwrap()[0].clone();
+    let base = e.apply(Command::AddClip { track: v1, asset: m.clone(), source_in: t(3.0), source_out: t(6.0), start: None }, u).unwrap()[0].clone();
+    let top = e.apply(Command::AddClip { track: v2, asset: m, source_in: t(0.0), source_out: t(2.0), start: Some(t(0.0)) }, u).unwrap()[0].clone();
+    // Червоний квадрат 0.3 кадру їде зліва направо, повернутий на 45°, з 1.5 с згасає.
+    e.apply(Command::SetTransform { clip: top.clone(), transform: Transform { x: 0.0, y: 0.0, scale: 0.3, rotation: 45.0 } }, u).unwrap();
+    e.apply(Command::SetKey { clip: top.clone(), param: Param::X, at: t(0.0), value: -0.3, ease: None }, u).unwrap();
+    e.apply(Command::SetKey { clip: top.clone(), param: Param::X, at: t(1.0), value: 0.3, ease: None }, u).unwrap();
+    e.apply(Command::SetKey { clip: top.clone(), param: Param::Opacity, at: t(1.5), value: 1.0, ease: None }, u).unwrap();
+    e.apply(Command::SetKey { clip: top.clone(), param: Param::Opacity, at: t(1.9), value: 0.0, ease: None }, u).unwrap();
+    let (w, h) = (160usize, 120usize);
+    let px = |f: &Vec<u8>, x: usize, y: usize| f[(y * w + x) * 4..][..3].to_vec();
+    let red = |p: Vec<u8>| p[0] > 150 && p[2] < 90;
+    let blue = |p: Vec<u8>| p[2] > 150 && p[0] < 90;
+    let f0 = &render(&e.project, 0.0, 0.1, w, h)[0];
+    assert!(red(px(f0, 32, 60)), "на 0 с квадрат зліва: {:?}", px(f0, 32, 60));
+    assert!(blue(px(f0, 128, 60)), "справа — тло: {:?}", px(f0, 128, 60));
+    let f1 = &render(&e.project, 1.2, 0.1, w, h)[0];
+    assert!(red(px(f1, 128, 60)) && blue(px(f1, 32, 60)), "на 1.2 с квадрат справа");
+    // Поворот: діагональ ромба тягнеться вертикально далі, ніж сторона квадрата.
+    assert!(red(px(f1, 128, 60 - 22)), "поворот 45°: {:?}", px(f1, 128, 38));
+    let f2 = &render(&e.project, 1.95, 0.03, w, h)[0];
+    assert!(blue(px(f2, 128, 60)), "після 1.9 с квадрат зник: {:?}", px(f2, 128, 60));
+
+    // Крива швидкості на тлі: 3 с вмісту при 1x→3x займають 1.5 с.
+    e.apply(Command::SetSpeedCurve { clip: base.clone(), points: vec![SpeedPoint { pos: 0.0, speed: 1.0 }, SpeedPoint { pos: 1.0, speed: 3.0 }] }, u).unwrap();
+    assert_eq!(e.project.clip(&base).unwrap().duration, t(1.5));
+    let frames = render(&e.project, 0.0, 1.4, w, h);
+    assert!(blue(px(frames.last().unwrap(), 150, 10)));
+    // Звук: крива + анімована гучність — PCM потрібної довжини (2 с, бо top триває до 2 с).
+    e.apply(Command::SetKey { clip: base.clone(), param: Param::Volume, at: t(0.0), value: 0.0, ease: None }, u).unwrap();
+    e.apply(Command::SetKey { clip: base, param: Param::Volume, at: t(1.0), value: 1.0, ease: None }, u).unwrap();
+    let args = export::audio_preview_args(&e.project, Time::ZERO).unwrap();
+    let pcm = std::process::Command::new(ffmpeg_bin()).args(&args).output().unwrap();
+    assert!(pcm.status.success(), "{}", String::from_utf8_lossy(&pcm.stderr));
+    let secs = pcm.stdout.len() as f64 / (48000.0 * 4.0);
+    assert!((secs - 2.0).abs() < 0.1, "{secs}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

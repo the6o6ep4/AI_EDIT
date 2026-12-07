@@ -74,6 +74,157 @@ fn slider_row<N: egui::emath::Numeric>(ui: &mut egui::Ui, label: &str, v: &mut N
     .inner
 }
 
+/// Ромбик ключового кадру: заповнений — ключ під плейхедом, контур — параметр анімовано.
+fn key_diamond(ui: &mut egui::Ui, state: u8, enabled: bool, tip: &str) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(18.0, 20.0), if enabled { Sense::click() } else { Sense::hover() });
+    let c = r.center();
+    let s = 5.0;
+    let pts = vec![c + Vec2::new(0.0, -s), c + Vec2::new(s, 0.0), c + Vec2::new(0.0, s), c + Vec2::new(-s, 0.0)];
+    let col = match state {
+        2 => theme::ACCENT,
+        1 => theme::ACCENT.gamma_multiply(0.7),
+        _ if resp.hovered() => theme::TEXT_DIM,
+        _ => theme::TEXT_FAINT,
+    };
+    let fill = if state == 2 { col } else { Color32::TRANSPARENT };
+    ui.painter().add(egui::Shape::convex_polygon(pts, fill, Stroke::new(1.3, col)));
+    resp.on_hover_text(tip)
+}
+
+/// Що зробити з анімованим параметром після взаємодії з рядком.
+enum AnimOut {
+    /// Застосувати одразу (окремий крок історії).
+    Now(Command),
+    /// Повзунок: зміни зливаються в один крок історії.
+    Live(Command, String),
+}
+
+/// Рядок параметра з ключовими кадрами: ромбик + назва + повзунок.
+/// `local` — плейхед у локальному часі кліпа, `mul` — множник для показу (100 для %).
+#[allow(clippy::too_many_arguments)]
+fn anim_row(ui: &mut egui::Ui, c: &Clip, param: Param, label: &str, local: Time, inside: bool, mul: f32, range: std::ops::RangeInclusive<f32>, suffix: &str) -> Option<AnimOut> {
+    let animated = c.is_animated(param);
+    let eps = er_core::TICKS_PER_SEC / 100;
+    let at_key = c.keys.get(&param).and_then(|k| k.iter().find(|k| (k.at - local).0.abs() <= eps)).copied();
+    let mut out = None;
+    ui.horizontal(|ui| {
+        let state = if at_key.is_some() { 2 } else if animated { 1 } else { 0 };
+        let tip = match (at_key.is_some(), inside) {
+            (true, _) => "Прибрати ключовий кадр",
+            (false, true) => "Додати ключовий кадр під плейхедом",
+            (false, false) => "Постав плейхед на кліп, щоб додати ключ",
+        };
+        if key_diamond(ui, state, inside || at_key.is_some(), tip).clicked() {
+            out = Some(match at_key {
+                Some(k) => AnimOut::Now(Command::RemoveKey { clip: c.id.clone(), param, at: k.at }),
+                None => AnimOut::Now(Command::SetKey { clip: c.id.clone(), param, at: local, value: c.value_at(param, local), ease: None }),
+            });
+        }
+        ui.add_sized([72.0, 20.0], egui::Label::new(RichText::new(label).color(if animated { theme::ACCENT } else { theme::TEXT_DIM })).truncate());
+        ui.spacing_mut().slider_width = (ui.available_width() - 110.0).max(50.0);
+        let orig = c.value_at(param, local) * mul;
+        let mut v = orig;
+        // Повзунок округлює показ до 2 знаків — це не зміна користувача.
+        if ui.add(egui::Slider::new(&mut v, range).suffix(suffix).max_decimals(2)).changed() && (v - orig).abs() > 0.006 {
+            let nv = v / mul;
+            let key = format!("anim:{}:{param:?}:{}", c.id, if animated { local.0 } else { -1 });
+            let cmd = if animated {
+                inside.then(|| Command::SetKey { clip: c.id.clone(), param, at: local, value: nv, ease: None })
+            } else {
+                Some(static_cmd(c, param, nv))
+            };
+            out = cmd.map(|cmd| AnimOut::Live(cmd, key));
+        }
+    });
+    out
+}
+
+/// Команда, що змінює статичне значення параметра.
+fn static_cmd(c: &Clip, param: Param, v: f32) -> Command {
+    let mut t = c.transform;
+    match param {
+        Param::Opacity => return Command::SetOpacity { clip: c.id.clone(), opacity: v.round_to(0.01) },
+        Param::Volume => return Command::SetVolume { clip: c.id.clone(), volume: v.round_to(0.01) },
+        Param::X => t.x = v.round_to(0.001),
+        Param::Y => t.y = v.round_to(0.001),
+        Param::Scale => t.scale = v.round_to(0.01),
+        Param::Rotation => t.rotation = v.round_to(0.1),
+    }
+    Command::SetTransform { clip: c.id.clone(), transform: t }
+}
+
+/// Редактор кривої швидкості: перетягуй точки, подвійний клік — нова точка, ПКМ — прибрати.
+/// Повертає нову криву, якщо її змінено.
+fn speed_curve_editor(ui: &mut egui::Ui, c: &Clip) -> Option<Vec<SpeedPoint>> {
+    let w = ui.available_width();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 96.0), Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::same(6), theme::CARD_HI);
+    // Вертикаль — логарифм швидкості 0.1..10, 1x посередині.
+    let y_of = |s: f32| rect.bottom() - 6.0 - (s.clamp(0.1, 10.0).log10() + 1.0) / 2.0 * (rect.height() - 12.0);
+    let s_of = |y: f32| 10f32.powf((rect.bottom() - 6.0 - y) / (rect.height() - 12.0) * 2.0 - 1.0).clamp(0.1, 10.0);
+    let x_of = |p: f32| rect.left() + 6.0 + p * (rect.width() - 12.0);
+    let p_of = |x: f32| ((x - rect.left() - 6.0) / (rect.width() - 12.0)).clamp(0.0, 1.0);
+    for (s, l, a) in [(0.1, "0.1x", egui::Align2::LEFT_BOTTOM), (1.0, "1x", egui::Align2::LEFT_BOTTOM), (10.0, "10x", egui::Align2::LEFT_TOP)] {
+        let y = y_of(s);
+        painter.hline(rect.x_range(), y, Stroke::new(1.0, theme::BORDER));
+        painter.text(Pos2::new(rect.left() + 4.0, y + if s > 5.0 { 1.0 } else { -1.0 }), a, l, egui::FontId::proportional(9.0), theme::TEXT_FAINT);
+    }
+    let mut curve = if c.speed_curve.is_empty() {
+        vec![SpeedPoint { pos: 0.0, speed: c.speed as f32 }, SpeedPoint { pos: 1.0, speed: c.speed as f32 }]
+    } else {
+        c.speed_curve.clone()
+    };
+    let line: Vec<Pos2> = curve.iter().map(|p| Pos2::new(x_of(p.pos), y_of(p.speed))).collect();
+    painter.add(egui::Shape::line(line.clone(), Stroke::new(2.0, theme::ACCENT)));
+    let drag_id = ui.scope_id().with(("curve-drag", &c.id));
+    let mut dragging: Option<usize> = ui.data(|d| d.get_temp(drag_id));
+    let pointer = resp.interact_pointer_pos().or(resp.hover_pos());
+    let nearest = pointer.and_then(|pp| line.iter().enumerate().map(|(i, q)| (i, q.distance(pp))).filter(|(_, d)| *d < 10.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i));
+    for (i, q) in line.iter().enumerate() {
+        let hot = Some(i) == nearest || Some(i) == dragging;
+        painter.circle(*q, if hot { 5.5 } else { 4.0 }, theme::ACCENT, Stroke::new(1.0, Color32::WHITE));
+    }
+    let mut changed = false;
+    if resp.drag_started() {
+        dragging = nearest;
+    }
+    if let (Some(i), Some(pp)) = (dragging, resp.interact_pointer_pos()) {
+        if resp.dragged() {
+            let lo = if i == 0 { 0.0 } else { curve[i - 1].pos + 0.02 };
+            let hi = if i + 1 == curve.len() { 1.0 } else { curve[i + 1].pos - 0.02 };
+            let pos = if i == 0 || i + 1 == curve.len() { curve[i].pos } else { p_of(pp.x).clamp(lo, hi) };
+            let speed = (s_of(pp.y) * 100.0).round() / 100.0;
+            if (pos - curve[i].pos).abs() > 1e-4 || (speed - curve[i].speed).abs() > 1e-3 {
+                curve[i] = SpeedPoint { pos, speed };
+                changed = true;
+            }
+        }
+    }
+    if resp.drag_stopped() {
+        dragging = None;
+    }
+    ui.data_mut(|d| d.insert_temp(drag_id, dragging));
+    if resp.double_clicked() && nearest.is_none() {
+        if let Some(pp) = pointer {
+            curve.push(SpeedPoint { pos: p_of(pp.x), speed: s_of(pp.y) });
+            curve.sort_by(|a, b| a.pos.total_cmp(&b.pos));
+            changed = true;
+        }
+    }
+    if resp.secondary_clicked() {
+        if let Some(i) = nearest.filter(|i| *i > 0 && *i + 1 < curve.len()) {
+            curve.remove(i);
+            changed = true;
+        }
+    }
+    let resp = resp.on_hover_text("Тягни точки. Подвійний клік — нова точка, правий клік — прибрати.");
+    if let Some(pp) = resp.hover_pos() {
+        painter.text(rect.right_top() + Vec2::new(-6.0, 4.0), egui::Align2::RIGHT_TOP, format!("{:.2}x", s_of(pp.y)), egui::FontId::monospace(10.0), theme::TEXT_DIM);
+    }
+    changed.then_some(curve)
+}
+
 impl EditRoomApp {
     // ------------------------------------------------------------------ верхня панель
 
@@ -414,6 +565,10 @@ impl EditRoomApp {
         };
         let mut cmds: Vec<Command> = vec![];
         let mut live: Vec<(Command, String)> = vec![];
+        let mut anim: Vec<Option<AnimOut>> = vec![];
+        // Плейхед у локальному часі кліпа (для ключових кадрів).
+        let inside = self.playhead >= c.start && self.playhead < c.end();
+        let local = (self.playhead - c.start).max(Time::ZERO).min(c.duration);
 
         // Шапка.
         ui.horizontal(|ui| {
@@ -461,13 +616,27 @@ impl EditRoomApp {
                         }
                     });
                     hint(ui, &format!("Джерело: {} – {}", source_in, *source_in + c.source_len()));
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Крива").color(theme::TEXT_DIM));
+                        for (key, name) in SPEED_PRESETS {
+                            if ui.small_button(name).clicked() {
+                                if let Some(points) = er_core::keys::speed_preset(key) {
+                                    cmds.push(Command::SetSpeedCurve { clip: id.clone(), points });
+                                }
+                            }
+                        }
+                        if !c.speed_curve.is_empty() && ui.small_button(format!("{} Стала", icon::X)).clicked() {
+                            cmds.push(Command::SetSpeedCurve { clip: id.clone(), points: vec![] });
+                        }
+                    });
+                    if let Some(points) = speed_curve_editor(ui, &c) {
+                        live.push((Command::SetSpeedCurve { clip: id.clone(), points }, format!("curve:{id}")));
+                    }
                 });
                 ui.add_space(6.0);
                 section(ui, "ЗВУК", |ui| {
-                    let mut vol = c.volume * 100.0;
-                    if slider_row(ui, "Гучність", &mut vol, 0.0..=200.0, "%").changed() {
-                        live.push((Command::SetVolume { clip: id.clone(), volume: (vol / 100.0).round_to(0.01) }, format!("vol:{id}")));
-                    }
+                    anim.push(anim_row(ui, &c, Param::Volume, "Гучність", local, inside, 100.0, 0.0..=200.0, "%"));
                     let max = (c.duration.secs() as f32 / 2.0).min(5.0);
                     let (mut fi, mut fo) = (c.fade_in.secs() as f32, c.fade_out.secs() as f32);
                     let a = slider_row(ui, "Поява", &mut fi, 0.0..=max, " с").changed();
@@ -488,16 +657,16 @@ impl EditRoomApp {
                     changed |= slider_row(ui, "Масштаб", &mut f.zoom, 0.5..=3.0, "x").changed();
                     changed |= slider_row(ui, "Зсув X", &mut f.pan_x, -1.0..=1.0, "").changed();
                     changed |= slider_row(ui, "Зсув Y", &mut f.pan_y, -1.0..=1.0, "").changed();
-                    let mut op = c.opacity * 100.0;
-                    if slider_row(ui, "Непрозорість", &mut op, 0.0..=100.0, "%").changed() {
-                        live.push((Command::SetOpacity { clip: id.clone(), opacity: (op / 100.0).round_to(0.01) }, format!("op:{id}")));
-                    }
                     if changed {
                         live.push((Command::SetFraming { clip: id.clone(), framing: f }, format!("frame:{id}")));
                     }
                     if !c.framing.is_default() && ui.small_button(format!("{} Скинути кадр", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
                         cmds.push(Command::SetFraming { clip: id.clone(), framing: Framing::default() });
                     }
+                });
+                ui.add_space(6.0);
+                section(ui, "ТРАНСФОРМАЦІЯ І АНІМАЦІЯ", |ui| {
+                    self.anim_section(ui, &c, local, inside, true, &mut anim, &mut cmds);
                 });
                 ui.add_space(6.0);
                 section(ui, "ПЕРЕХІД НА ВХОДІ", |ui| {
@@ -621,6 +790,16 @@ impl EditRoomApp {
                         live.push((Command::EditText { clip: id.clone(), text: None, style: Some(s) }, format!("style:{id}")));
                     }
                 });
+                ui.add_space(6.0);
+                section(ui, "АНІМАЦІЯ", |ui| {
+                    self.anim_section(ui, &c, local, inside, false, &mut anim, &mut cmds);
+                });
+            }
+        }
+        for a in anim.into_iter().flatten() {
+            match a {
+                AnimOut::Now(cmd) => cmds.push(cmd),
+                AnimOut::Live(cmd, key) => live.push((cmd, key)),
             }
         }
         for (cmd, key) in live {
@@ -639,6 +818,55 @@ impl EditRoomApp {
                 Err(e) => self.toast(e.to_string(), true),
             }
         }
+    }
+
+    /// Параметри трансформації з ключовими кадрами + навігація між ключами.
+    #[allow(clippy::too_many_arguments)]
+    fn anim_section(&mut self, ui: &mut egui::Ui, c: &Clip, local: Time, inside: bool, media: bool, anim: &mut Vec<Option<AnimOut>>, cmds: &mut Vec<Command>) {
+        anim.push(anim_row(ui, c, Param::X, "Позиція X", local, inside, 100.0, -100.0..=100.0, "%"));
+        anim.push(anim_row(ui, c, Param::Y, "Позиція Y", local, inside, 100.0, -100.0..=100.0, "%"));
+        if media {
+            anim.push(anim_row(ui, c, Param::Scale, "Масштаб", local, inside, 100.0, 5.0..=400.0, "%"));
+            anim.push(anim_row(ui, c, Param::Rotation, "Поворот", local, inside, 1.0, -180.0..=180.0, "°"));
+        }
+        anim.push(anim_row(ui, c, Param::Opacity, "Непрозорість", local, inside, 100.0, 0.0..=100.0, "%"));
+        // Ключі кліпа: перехід до попереднього/наступного, тип переходу.
+        let mut times: Vec<Time> = c.keys.values().flatten().map(|k| k.at).collect();
+        times.sort();
+        times.dedup();
+        let eps = er_core::TICKS_PER_SEC / 100;
+        ui.horizontal(|ui| {
+            let prev = times.iter().rev().find(|t| **t < local - Time(eps)).copied();
+            let next = times.iter().find(|t| **t > local + Time(eps)).copied();
+            if ui.add_enabled(prev.is_some(), egui::Button::new(icon::CARET_LEFT).small()).on_hover_text("Попередній ключ").clicked() {
+                self.seek(c.start + prev.unwrap().max(Time::ZERO));
+            }
+            ui.label(RichText::new(format!("{} ключ.", times.len())).small().color(theme::TEXT_DIM));
+            if ui.add_enabled(next.is_some(), egui::Button::new(icon::CARET_RIGHT).small()).on_hover_text("Наступний ключ").clicked() {
+                self.seek(c.start + next.unwrap().min(c.duration - Time(1)));
+            }
+            let here: Vec<(Param, er_core::Key)> = c.keys.iter().filter_map(|(p, ks)| ks.iter().find(|k| (k.at - local).0.abs() <= eps).map(|k| (*p, *k))).collect();
+            if let Some((_, k0)) = here.first() {
+                egui::ComboBox::from_id_salt("ease").selected_text(k0.ease.label()).width(90.0).show_ui(ui, |ui| {
+                    for e in [Ease::Linear, Ease::Smooth, Ease::Hold] {
+                        if ui.selectable_label(k0.ease == e, e.label()).clicked() {
+                            for (p, k) in &here {
+                                cmds.push(Command::SetKey { clip: c.id.clone(), param: *p, at: k.at, value: k.value, ease: Some(e) });
+                            }
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Як значення йде від цього ключа до наступного");
+            }
+            if !c.keys.is_empty() && ui.small_button(format!("{} Усі", icon::TRASH)).on_hover_text("Прибрати всі ключові кадри кліпа").clicked() {
+                cmds.push(Command::ClearKeys { clip: c.id.clone(), param: None });
+            }
+        });
+        if media && !c.transform.is_default() && !c.keys.keys().any(|p| matches!(p, Param::X | Param::Y | Param::Scale | Param::Rotation)) && ui.small_button(format!("{} Скинути трансформацію", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
+            cmds.push(Command::SetTransform { clip: c.id.clone(), transform: Transform::default() });
+        }
+        hint(ui, "Ромбик — ключовий кадр під плейхедом. Коли ключі є, повзунок змінює значення в поточному моменті.");
     }
 
     fn agent_panel(&mut self, ui: &mut egui::Ui) {

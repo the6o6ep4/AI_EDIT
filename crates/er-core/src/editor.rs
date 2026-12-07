@@ -329,6 +329,39 @@ mod tests {
     }
 
     #[test]
+    fn keyframes_and_speed_curve() {
+        use crate::keys::{Param, SpeedPoint};
+        let (mut e, m, v) = setup();
+        let u = EditOrigin::User;
+        let t = Time::from_secs;
+        let a = add(&mut e, &m, &v, 0.0, 4.0);
+        let b = add(&mut e, &m, &v, 10.0, 12.0); // 4..6
+        e.apply(Command::SetKey { clip: a.clone(), param: Param::Opacity, at: t(1.0), value: 0.0, ease: None }, u).unwrap();
+        e.apply(Command::SetKey { clip: a.clone(), param: Param::Opacity, at: t(3.0), value: 1.0, ease: None }, u).unwrap();
+        assert_eq!(e.project.clip(&a).unwrap().value_at(Param::Opacity, t(2.0)), 0.5);
+        // Розрізання на 2 с: права половина бачить той самий момент анімації.
+        let r = e.apply(Command::SplitClip { clip: a.clone(), at: t(2.0) }, u).unwrap()[1].clone();
+        assert_eq!(e.project.clip(&r).unwrap().value_at(Param::Opacity, Time::ZERO), 0.5);
+        assert_eq!(e.project.clip(&r).unwrap().value_at(Param::Opacity, t(1.0)), 1.0);
+        // Крива швидкості 1x -> 3x (середня 2x): 4 с вмісту стають 2 с, b зсувається.
+        e.apply(Command::DeleteClips { clips: vec![r.clone()], ripple: false }, u).unwrap();
+        e.apply(Command::TrimClip { clip: a.clone(), start: None, end: Some(t(4.0)) }, u).unwrap();
+        let pts = vec![SpeedPoint { pos: 0.0, speed: 1.0 }, SpeedPoint { pos: 1.0, speed: 3.0 }];
+        e.apply(Command::SetSpeedCurve { clip: a.clone(), points: pts }, u).unwrap();
+        assert_eq!(span(&e, &a), (0.0, 2.0, 0.0));
+        assert_eq!(span(&e, &b), (2.0, 4.0, 10.0));
+        // Половина часу кліпа = 0.75 від 2x... тобто 1.5 с джерела з 4.
+        let c = e.project.clip(&a).unwrap();
+        assert!((c.src_at(t(1.0)).secs() - 1.5).abs() < 1e-6);
+        let r = e.apply(Command::SplitClip { clip: a.clone(), at: t(1.0) }, u).unwrap()[1].clone();
+        assert_eq!(span(&e, &r), (1.0, 2.0, 1.5));
+        assert!((e.project.clip(&r).unwrap().source_len().secs() - 2.5).abs() < 1e-6);
+        // Стала швидкість знову.
+        e.apply(Command::SetSpeedCurve { clip: r.clone(), points: vec![] }, u).unwrap();
+        assert!(e.project.clip(&r).unwrap().speed_curve.is_empty());
+    }
+
+    #[test]
     fn editing_tools() {
         let (mut e, m, v) = setup();
         let a = add(&mut e, &m, &v, 0.0, 4.0); // 0..4

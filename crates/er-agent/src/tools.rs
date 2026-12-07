@@ -184,6 +184,88 @@ pub struct SetFraming {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct SetTransformArg {
+    pub clip_id: String,
+    /// Зсув по горизонталі, частка ширини кадру: 0 — центр, 0.25 — на чверть кадру вправо.
+    pub x: Option<f32>,
+    /// Зсув по вертикалі, частка висоти кадру (додатний — вниз).
+    pub y: Option<f32>,
+    /// Масштаб: 1 — без змін, 0.4 — картинка в картинці, 1.2 — наближення.
+    pub scale: Option<f32>,
+    /// Поворот у градусах за годинниковою стрілкою.
+    pub rotation: Option<f32>,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamArg {
+    X,
+    Y,
+    Scale,
+    Rotation,
+    Opacity,
+    Volume,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EaseArg {
+    #[default]
+    Linear,
+    Smooth,
+    Hold,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct KeyArg {
+    /// Момент на ТАЙМЛАЙНІ в секундах (не в кліпі).
+    pub time_sec: f64,
+    pub value: f32,
+    /// Як іти до наступного ключа: linear, smooth (плавно), hold (стрибком).
+    pub ease: Option<EaseArg>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetKeyframes {
+    pub clip_id: String,
+    /// x, y (частки кадру), scale (1 = без змін), rotation (градуси), opacity (0..1), volume (0..4).
+    pub param: ParamArg,
+    /// Ключі параметра; замінюють попередні. Порожній список прибирає анімацію.
+    pub keys: Vec<KeyArg>,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum SpeedPresetArg {
+    /// Швидко — різке сповільнення посередині — швидко.
+    Hero,
+    /// Повільно — прискорення посередині — повільно.
+    Montage,
+    /// Майже стоп-кадр посередині.
+    Bullet,
+    SlowDown,
+    SpeedUp,
+    /// Прибрати криву (стала швидкість).
+    Constant,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SpeedPointArg {
+    /// Позиція в кліпі 0..1.
+    pub pos: f32,
+    /// Швидкість 0.1..10.
+    pub speed: f32,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetSpeedCurveArg {
+    pub clip_id: String,
+    /// Готова крива. Або задай `points`.
+    pub preset: Option<SpeedPresetArg>,
+    pub points: Option<Vec<SpeedPointArg>>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct ClipArg {
     pub clip_id: String,
 }
@@ -353,6 +435,9 @@ pub fn definitions() -> Vec<Value> {
         tool::<SetVolume>("set_volume", "Гучність кліпа (0–4, 1 = без змін)."),
         tool::<SetFades>("set_audio_fades", "Плавна поява / згасання звуку кліпа (секунди)."),
         tool::<SetFraming>("set_framing", "Кадрування кліпа: вписати чи заповнити кадр, масштаб, зсув. Для 9:16 з горизонтального відео — fill і зсув на об'єкт."),
+        tool::<SetTransformArg>("set_transform", "Позиція, масштаб і поворот кліпа в кадрі (картинка в картинці, наближення). Задані поля змінюються, інші лишаються."),
+        tool::<SetKeyframes>("set_keyframes", "Анімація параметра ключовими кадрами: рух, наїзд, поворот, поява/зникнення, зміна гучності (напр. приглушити музику під голос). Час ключів — на таймлайні."),
+        tool::<SetSpeedCurveArg>("set_speed_curve", "Плавна зміна швидкості всередині кліпа (speed ramp). Вміст той самий, тривалість кліпа змінюється, наступні кліпи доріжки зсуваються."),
         tool::<ClipArg>("duplicate_clip", "Зробити копію кліпа одразу після нього (або в кінці доріжки)."),
         tool::<AddTransition>("add_transition", "Поставити перехід на початку кліпа (kind=none прибирає перехід)."),
         tool::<ApplyEffect>("apply_effect", "Додати ефект до кліпа або прибрати всі (clear_all)."),
@@ -574,6 +659,55 @@ async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, Too
             let framing = Framing { mode, zoom: a.zoom.unwrap_or(1.0), pan_x: a.pan_x.unwrap_or(0.0), pan_y: a.pan_y.unwrap_or(0.0) };
             edit(ctx, Command::SetFraming { clip: a.clip_id, framing })
         }
+        "set_transform" => {
+            let a: SetTransformArg = parse(input)?;
+            let c = ctx.editor.lock().unwrap().project.clip(&a.clip_id).cloned().ok_or_else(|| ToolResult::error(format!("немає кліпа {}", a.clip_id)))?;
+            let tr = c.transform;
+            let transform = Transform { x: a.x.unwrap_or(tr.x), y: a.y.unwrap_or(tr.y), scale: a.scale.unwrap_or(tr.scale), rotation: a.rotation.unwrap_or(tr.rotation) };
+            edit(ctx, Command::SetTransform { clip: a.clip_id, transform })
+        }
+        "set_keyframes" => {
+            let a: SetKeyframes = parse(input)?;
+            let start = ctx.editor.lock().unwrap().project.clip(&a.clip_id).map(|c| c.start).ok_or_else(|| ToolResult::error(format!("немає кліпа {}", a.clip_id)))?;
+            let param = match a.param {
+                ParamArg::X => Param::X,
+                ParamArg::Y => Param::Y,
+                ParamArg::Scale => Param::Scale,
+                ParamArg::Rotation => Param::Rotation,
+                ParamArg::Opacity => Param::Opacity,
+                ParamArg::Volume => Param::Volume,
+            };
+            let mut res = edit(ctx, Command::ClearKeys { clip: a.clip_id.clone(), param: Some(param) })?;
+            for k in a.keys {
+                let ease = match k.ease.unwrap_or_default() {
+                    EaseArg::Linear => Ease::Linear,
+                    EaseArg::Smooth => Ease::Smooth,
+                    EaseArg::Hold => Ease::Hold,
+                };
+                res = edit(ctx, Command::SetKey { clip: a.clip_id.clone(), param, at: t(k.time_sec) - start, value: k.value, ease: Some(ease) })?;
+            }
+            Ok(res)
+        }
+        "set_speed_curve" => {
+            let a: SetSpeedCurveArg = parse(input)?;
+            let points = match (a.preset, a.points) {
+                (Some(SpeedPresetArg::Constant), _) => vec![],
+                (Some(pr), _) => {
+                    let key = match pr {
+                        SpeedPresetArg::Hero => "hero",
+                        SpeedPresetArg::Montage => "montage",
+                        SpeedPresetArg::Bullet => "bullet",
+                        SpeedPresetArg::SlowDown => "slow_down",
+                        SpeedPresetArg::SpeedUp => "speed_up",
+                        SpeedPresetArg::Constant => unreachable!(),
+                    };
+                    er_core::keys::speed_preset(key).unwrap_or_default()
+                }
+                (None, Some(pts)) => pts.iter().map(|p| SpeedPoint { pos: p.pos, speed: p.speed }).collect(),
+                (None, None) => return Err(ToolResult::error("потрібен preset або points".to_string())),
+            };
+            edit(ctx, Command::SetSpeedCurve { clip: a.clip_id, points })
+        }
         "duplicate_clip" => {
             let a: ClipArg = parse(input)?;
             edit(ctx, Command::DuplicateClip { clip: a.clip_id })
@@ -741,7 +875,7 @@ pub fn frame_source_at(p: &Project, at: Time) -> Option<(PathBuf, Time)> {
             if let ClipKind::Media { asset, source_in } = &c.kind {
                 let a = p.asset(asset)?;
                 if a.has_video {
-                    return Some((PathBuf::from(&a.path), *source_in + (at - c.start).scale(c.speed)));
+                    return Some((PathBuf::from(&a.path), *source_in + c.src_at(at - c.start)));
                 }
             }
         }
@@ -780,6 +914,21 @@ pub fn timeline_json(p: &Project, s: Time, e: Time) -> Value {
                     }
                     if (c.speed - 1.0).abs() > 1e-6 {
                         v["speed"] = json!(c.speed);
+                    }
+                    if !c.speed_curve.is_empty() {
+                        v["speed_curve"] = json!(c.speed_curve.iter().map(|p| [p.pos, p.speed]).collect::<Vec<_>>());
+                    }
+                    if !c.transform.is_default() {
+                        v["transform"] = json!(c.transform);
+                    }
+                    if !c.keys.is_empty() {
+                        // Ключі в часі таймлайну.
+                        let k: serde_json::Map<String, Value> = c
+                            .keys
+                            .iter()
+                            .map(|(p, ks)| (format!("{p:?}").to_lowercase(), json!(ks.iter().map(|k| [r2(c.start + k.at), k.value as f64]).collect::<Vec<_>>())))
+                            .collect();
+                        v["keyframes"] = Value::Object(k);
                     }
                     if (c.volume - 1.0).abs() > 1e-6 && matches!(c.kind, ClipKind::Media { .. }) {
                         v["volume"] = json!(c.volume);

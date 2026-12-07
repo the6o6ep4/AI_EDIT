@@ -1,6 +1,7 @@
 //! Команди редагування. Через них проходить КОЖНА зміна проєкту: кнопки UI,
 //! гарячі клавіші та інструменти агента викликають ті самі команди.
 
+use crate::keys::{self, Ease, Key, Keyframes, Param, SpeedPoint, Transform};
 use crate::model::*;
 use crate::time::Time;
 use serde::{Deserialize, Serialize};
@@ -81,6 +82,27 @@ pub enum Command {
     /// Плавна поява / згасання звуку кліпа.
     SetFades { clip: String, fade_in: Time, fade_out: Time },
     SetFraming { clip: String, framing: Framing },
+    /// Статична трансформація: зсув (частки кадру), масштаб, поворот у градусах.
+    SetTransform { clip: String, transform: Transform },
+    /// Додати або замінити ключовий кадр параметра в локальний момент `at` (0 = початок кліпа).
+    SetKey {
+        clip: String,
+        param: Param,
+        at: Time,
+        value: f32,
+        #[serde(default)]
+        ease: Option<Ease>,
+    },
+    RemoveKey { clip: String, param: Param, at: Time },
+    /// Прибрати всі ключі параметра (або всі ключі кліпа, якщо `param = None`).
+    ClearKeys {
+        clip: String,
+        #[serde(default)]
+        param: Option<Param>,
+    },
+    /// Крива швидкості (speed ramp). Вміст кліпа лишається тим самим, тривалість
+    /// перераховується, наступні кліпи доріжки зсуваються. Порожній список — стала швидкість.
+    SetSpeedCurve { clip: String, points: Vec<SpeedPoint> },
     /// Копія кліпа одразу після нього (або в кінці доріжки, якщо місця немає).
     DuplicateClip { clip: String },
     AddMarker { at: Time, label: String },
@@ -132,6 +154,16 @@ impl Command {
             SetFades { clip, .. } => format!("Згасання звуку {clip}"),
             SetFraming { clip, framing } => format!("Кадрування {clip} ({:?}, x{:.2})", framing.mode, framing.zoom),
             DuplicateClip { clip } => format!("Дубльовано {clip}"),
+            SetTransform { clip, .. } => format!("Трансформація {clip}"),
+            SetKey { clip, param, at, value, .. } => format!("Ключ «{}» = {value:.2} на {at} у {clip}", param.label()),
+            RemoveKey { clip, param, at } => format!("Прибрано ключ «{}» на {at} у {clip}", param.label()),
+            ClearKeys { clip, param } => match param {
+                Some(p) => format!("Прибрано анімацію «{}» у {clip}", p.label()),
+                None => format!("Прибрано всі анімації {clip}"),
+            },
+            SetSpeedCurve { clip, points } => {
+                if points.is_empty() { format!("Стала швидкість {clip}") } else { format!("Крива швидкості {clip}") }
+            }
             AddMarker { at, label } => format!("Маркер «{}» на {at}", short(label)),
             RemoveMarker { marker } => format!("Видалено маркер {marker}"),
             SetSettings { settings } => format!("Формат {}x{}", settings.width, settings.height),
@@ -215,14 +247,9 @@ impl Command {
                 let shift = tail - head;
                 {
                     let cm = &mut p.tracks[ti].clips[ci];
-                    if let ClipKind::Media { source_in, .. } = &mut cm.kind {
-                        let ns = *source_in + head.scale(cm.speed);
-                        if ns < Time::ZERO {
-                            return Err(EditError::Invalid("не можна розтягнути кліп раніше за початок медіа".into()));
-                        }
-                        *source_in = ns;
-                    }
-                    cm.duration = new_dur;
+                    cm.reshape(head, new_dur).map_err(EditError::Invalid)?;
+                    // Кліп лишається на місці, змінюється лише вміст.
+                    cm.start = old_start;
                     cm.origin = origin;
                 }
                 check_source_bounds(p, clip)?;
@@ -249,18 +276,11 @@ impl Command {
                 if *at <= left.start || *at >= p.tracks[ti].clips[ri].end() {
                     return Err(EditError::Invalid("стик має лишатися всередині обох кліпів".into()));
                 }
-                p.tracks[ti].clips[ci].duration = left.duration + d;
+                p.tracks[ti].clips[ci].reshape(Time::ZERO, left.duration + d).map_err(EditError::Invalid)?;
                 p.tracks[ti].clips[ci].origin = origin;
                 let r = &mut p.tracks[ti].clips[ri];
-                if let ClipKind::Media { source_in, .. } = &mut r.kind {
-                    let ns = *source_in + d.scale(r.speed);
-                    if ns < Time::ZERO {
-                        return Err(EditError::Invalid("наступний кліп не можна подовжити раніше за початок медіа".into()));
-                    }
-                    *source_in = ns;
-                }
-                r.start = *at;
-                r.duration = r.duration - d;
+                let rd = r.duration - d;
+                r.reshape(d, rd).map_err(|e| EditError::Invalid(format!("наступний кліп: {e}")))?;
                 r.origin = origin;
                 check_source_bounds(p, clip)?;
                 check_source_bounds(p, &right_id)?;
@@ -298,11 +318,9 @@ impl Command {
                     let id = p.tracks[ti].clips[pi].id.clone();
                     editable(p, &id)?;
                     let pc = &mut p.tracks[ti].clips[pi];
-                    pc.duration = pc.duration + d;
+                    let nd = pc.duration + d;
+                    pc.reshape(Time::ZERO, nd).map_err(|e| EditError::Invalid(format!("попередній кліп: {e}")))?;
                     pc.origin = origin;
-                    if pc.duration <= Time::ZERO {
-                        return Err(EditError::Invalid("попередній кліп став би порожнім".into()));
-                    }
                     check_source_bounds(p, &id)?;
                     changed.push(id);
                 }
@@ -310,19 +328,9 @@ impl Command {
                     let id = p.tracks[ti].clips[ni].id.clone();
                     editable(p, &id)?;
                     let nc = &mut p.tracks[ti].clips[ni];
-                    if let ClipKind::Media { source_in, .. } = &mut nc.kind {
-                        let ns = *source_in + d.scale(nc.speed);
-                        if ns < Time::ZERO {
-                            return Err(EditError::Invalid("наступний кліп не можна подовжити раніше за початок медіа".into()));
-                        }
-                        *source_in = ns;
-                    }
-                    nc.start = nc.start + d;
-                    nc.duration = nc.duration - d;
+                    let nd = nc.duration - d;
+                    nc.reshape(d, nd).map_err(|e| EditError::Invalid(format!("наступний кліп: {e}")))?;
                     nc.origin = origin;
-                    if nc.duration <= Time::ZERO {
-                        return Err(EditError::Invalid("наступний кліп став би порожнім".into()));
-                    }
                     changed.push(id);
                 }
                 let cm = &mut p.tracks[ti].clips[ci];
@@ -345,7 +353,13 @@ impl Command {
                 if !(0.1..=10.0).contains(&speed) {
                     return Err(EditError::Invalid(format!("швидкість {speed:.2}x поза межами 0.1–10")));
                 }
-                c.speed = (speed * 10000.0).round() / 10000.0;
+                let new_speed = (speed * 10000.0).round() / 10000.0;
+                let ratio = new_speed / c.speed;
+                for pt in c.speed_curve.iter_mut() {
+                    pt.speed = (pt.speed as f64 * ratio) as f32;
+                }
+                c.scale_keys((ne - ns).secs() / c.duration.secs());
+                c.speed = new_speed;
                 c.start = ns;
                 c.duration = ne - ns;
                 c.origin = origin;
@@ -393,6 +407,9 @@ impl Command {
                     fade_in: Time::ZERO,
                     fade_out: Time::ZERO,
                     framing: Framing::default(),
+                    transform: Transform::default(),
+                    keys: Keyframes::new(),
+                    speed_curve: vec![],
                 };
                 let t = p.track_mut(track).unwrap();
                 t.clips.push(clip);
@@ -423,6 +440,9 @@ impl Command {
                     fade_in: Time::ZERO,
                     fade_out: Time::ZERO,
                     framing: Framing::default(),
+                    transform: Transform::default(),
+                    keys: Keyframes::new(),
+                    speed_curve: vec![],
                 };
                 let t = p.track_mut(track).unwrap();
                 t.clips.push(clip);
@@ -460,15 +480,7 @@ impl Command {
                     return Err(EditError::Invalid("кінець має бути після початку".into()));
                 }
                 let shift = new_start - c.start;
-                if let ClipKind::Media { source_in, .. } = &mut c.kind {
-                    let ns = *source_in + shift.scale(c.speed);
-                    if ns < Time::ZERO {
-                        return Err(EditError::Invalid("не можна розтягнути кліп раніше за початок медіа".into()));
-                    }
-                    *source_in = ns;
-                }
-                c.start = new_start;
-                c.duration = new_end - new_start;
+                c.reshape(shift, new_end - new_start).map_err(EditError::Invalid)?;
                 c.origin = origin;
                 check_source_bounds(p, clip)?;
                 vec![clip.clone()]
@@ -536,8 +548,14 @@ impl Command {
                 }
                 let c = editable(p, clip)?;
                 let src = c.source_len();
+                let ratio = speed / c.speed;
+                for pt in c.speed_curve.iter_mut() {
+                    pt.speed = (pt.speed as f64 * ratio) as f32;
+                }
+                let new_dur = src.scale(1.0 / speed);
+                c.scale_keys(new_dur.secs() / c.duration.secs());
                 c.speed = *speed;
-                c.duration = src.scale(1.0 / speed);
+                c.duration = new_dur;
                 c.origin = origin;
                 vec![clip.clone()]
             }
@@ -617,6 +635,87 @@ impl Command {
                 c.framing = Framing { pan_x: framing.pan_x.clamp(-1.0, 1.0), pan_y: framing.pan_y.clamp(-1.0, 1.0), ..*framing };
                 c.origin = origin;
                 vec![clip.clone()]
+            }
+            SetTransform { clip, transform } => {
+                let c = editable(p, clip)?;
+                for (param, v) in [(Param::X, transform.x), (Param::Y, transform.y), (Param::Scale, transform.scale), (Param::Rotation, transform.rotation)] {
+                    if !v.is_finite() {
+                        return Err(EditError::Invalid(format!("{}: некоректне значення", param.label())));
+                    }
+                    c.set_static(param, v);
+                }
+                c.origin = origin;
+                vec![clip.clone()]
+            }
+            SetKey { clip, param, at, value, ease } => {
+                let c = editable(p, clip)?;
+                if !value.is_finite() {
+                    return Err(EditError::Invalid("некоректне значення".into()));
+                }
+                if *param == Param::Volume && matches!(c.kind, ClipKind::Text { .. }) {
+                    return Err(EditError::Invalid("у тексту немає звуку".into()));
+                }
+                let keys = c.keys.entry(*param).or_default();
+                let ease = ease.or_else(|| keys::eval_ease(keys, *at)).unwrap_or_default();
+                keys::upsert_key(keys, Key { at: *at, value: param.clamp_value(*value), ease });
+                c.origin = origin;
+                vec![clip.clone()]
+            }
+            RemoveKey { clip, param, at } => {
+                let c = editable(p, clip)?;
+                let eps = crate::time::TICKS_PER_SEC / 100;
+                let keys = c.keys.get_mut(param).ok_or_else(|| EditError::Invalid(format!("у {clip} немає анімації «{}»", param.label())))?;
+                let i = keys.iter().position(|k| (k.at - *at).0.abs() <= eps).ok_or_else(|| EditError::Invalid(format!("немає ключа на {at}")))?;
+                let removed = keys.remove(i);
+                if keys.is_empty() {
+                    // Останній ключ: значення лишається як статичне.
+                    c.keys.remove(param);
+                    c.set_static(*param, removed.value);
+                }
+                c.origin = origin;
+                vec![clip.clone()]
+            }
+            ClearKeys { clip, param } => {
+                let c = editable(p, clip)?;
+                match param {
+                    Some(pm) => {
+                        c.keys.remove(pm);
+                    }
+                    None => c.keys = Keyframes::new(),
+                }
+                c.origin = origin;
+                vec![clip.clone()]
+            }
+            SetSpeedCurve { clip, points } => {
+                let (ti, ci) = p.find_clip(clip).ok_or_else(|| nf(clip))?;
+                editable(p, clip)?;
+                let c = &mut p.tracks[ti].clips[ci];
+                if !matches!(c.kind, ClipKind::Media { .. }) {
+                    return Err(EditError::Invalid("крива швидкості лише для медіакліпів".into()));
+                }
+                let curve = keys::normalize_curve(points);
+                if !points.is_empty() && curve.len() < 2 {
+                    return Err(EditError::Invalid("потрібно щонайменше дві точки".into()));
+                }
+                let src = c.source_len();
+                let old_end = c.end();
+                let avg = if curve.is_empty() { c.speed } else { keys::curve_integral(&curve, 1.0) };
+                let new_dur = src.scale(1.0 / avg);
+                c.scale_keys(new_dur.secs() / c.duration.secs());
+                c.speed_curve = curve;
+                c.speed = avg;
+                c.duration = new_dur;
+                c.origin = origin;
+                let shift = c.end() - old_end;
+                let mut changed = vec![clip.clone()];
+                for o in p.tracks[ti].clips.iter_mut().filter(|o| o.id != *clip && o.start >= old_end) {
+                    if o.locked {
+                        return Err(EditError::Locked(o.id.clone()));
+                    }
+                    o.start = o.start + shift;
+                    changed.push(o.id.clone());
+                }
+                changed
             }
             DuplicateClip { clip } => {
                 let (ti, ci) = p.find_clip(clip).ok_or_else(|| nf(clip))?;
@@ -725,14 +824,10 @@ fn split_at(track: &mut Track, ci: usize, at: Time, new_id: String, origin: Edit
     let left_len = at - c.start;
     let mut right = c.clone();
     right.id = new_id;
-    right.start = at;
-    right.duration = c.duration - left_len;
+    right.reshape(left_len, c.duration - left_len).map_err(EditError::Invalid)?;
     right.transition_in = None;
     right.origin = origin;
-    if let ClipKind::Media { source_in, .. } = &mut right.kind {
-        *source_in = *source_in + left_len.scale(c.speed);
-    }
-    c.duration = left_len;
+    c.reshape(Time::ZERO, left_len).map_err(EditError::Invalid)?;
     c.origin = origin;
     track.clips.insert(ci + 1, right);
     Ok(())

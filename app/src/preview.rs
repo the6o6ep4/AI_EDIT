@@ -117,14 +117,8 @@ impl Preview {
     pub fn update_texture(&mut self) {
         let mut frame = None;
         if let Some(p) = &mut self.play {
-            if p.started.is_none() {
-                if let Ok(f) = p.rx.try_recv() {
-                    p.started = Some(Instant::now());
-                    p.shown = 1;
-                    frame = Some(f);
-                }
-            } else {
-                let target = (p.started.unwrap().elapsed().as_secs_f64() * FPS) as usize + 1;
+            if let Some(st) = p.started {
+                let target = (st.elapsed().as_secs_f64() * FPS) as usize + 1;
                 while p.shown < target {
                     match p.rx.try_recv() {
                         Ok(f) => {
@@ -134,6 +128,10 @@ impl Preview {
                         Err(_) => break,
                     }
                 }
+            } else if let Ok(f) = p.rx.try_recv() {
+                p.started = Some(Instant::now());
+                p.shown = 1;
+                frame = Some(f);
             }
         } else {
             let mut g = self.latest.lock().unwrap();
