@@ -1,0 +1,24 @@
+[package]
+name = "edit-room"
+version.workspace = true
+edition.workspace = true
+description = "Десктопний відеоредактор з агентом Claude"
+
+[[bin]]
+name = "edit-room"
+path = "src/main.rs"
+
+[dependencies]
+er-core.workspace = true
+er-media.workspace = true
+er-agent.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland", "accesskit", "clipboard", "persistence"] }
+egui_extras = "0.38"
+rfd = "0.18"
+keyring = "4"
+directories = "6"

@@ -1,0 +1,18 @@
+[package]
+name = "er-agent"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+er-core.workspace = true
+er-media.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+schemars.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+futures-util.workspace = true
+tracing.workspace = true
+base64 = "0.22"

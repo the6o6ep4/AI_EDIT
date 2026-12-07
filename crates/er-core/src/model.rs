@@ -1,0 +1,293 @@
+//! Модель проєкту: медіа, доріжки, кліпи. Серіалізується в JSON (`*.erproj`).
+
+use crate::time::Time;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Settings {
+    pub width: u32,
+    pub height: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings { width: 1920, height: 1080, fps_num: 30, fps_den: 1 }
+    }
+}
+
+impl Settings {
+    pub fn fps(&self) -> f64 {
+        self.fps_num as f64 / self.fps_den as f64
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Scene {
+    pub start: Time,
+    pub end: Time,
+    /// Опис сцени від моделі (хто в кадрі, що відбувається, якість).
+    pub description: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Word {
+    pub start: Time,
+    pub end: Time,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct MediaAnalysis {
+    pub scenes: Vec<Scene>,
+    pub transcript: Vec<Word>,
+    pub silences: Vec<(Time, Time)>,
+    pub beats: Vec<Time>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct MediaAsset {
+    pub id: String,
+    pub path: String,
+    pub name: String,
+    pub duration: Time,
+    pub has_video: bool,
+    pub has_audio: bool,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default)]
+    pub analysis: MediaAnalysis,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackKind {
+    Video,
+    Audio,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum EditOrigin {
+    #[default]
+    User,
+    Agent { run: u32 },
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionKind {
+    Dissolve,
+    FadeBlack,
+    SlideLeft,
+    SlideRight,
+    Zoom,
+    Wipe,
+    Blur,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Transition {
+    pub kind: TransitionKind,
+    pub duration: Time,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Effect {
+    Color { exposure: f32, contrast: f32, saturation: f32, temperature: f32 },
+    Blur { radius: f32 },
+    Sharpen { amount: f32 },
+    Vignette { amount: f32 },
+    Zoom { from: f32, to: f32 },
+    BlackAndWhite,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TextStyle {
+    pub size: f32,
+    pub color: [u8; 4],
+    pub outline: bool,
+    pub background: bool,
+    /// Вертикальна позиція 0.0 (верх) .. 1.0 (низ).
+    pub y: f32,
+    pub highlight_words: bool,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        TextStyle { size: 48.0, color: [255, 255, 255, 255], outline: true, background: false, y: 0.85, highlight_words: false }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClipKind {
+    Media { asset: String, source_in: Time },
+    Text { text: String, style: TextStyle },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Clip {
+    pub id: String,
+    pub kind: ClipKind,
+    /// Початок на таймлайні.
+    pub start: Time,
+    /// Тривалість на таймлайні (з урахуванням швидкості).
+    pub duration: Time,
+    pub speed: f64,
+    pub volume: f32,
+    pub opacity: f32,
+    #[serde(default)]
+    pub effects: Vec<Effect>,
+    pub transition_in: Option<Transition>,
+    #[serde(default)]
+    pub origin: EditOrigin,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+impl Clip {
+    pub fn end(&self) -> Time {
+        self.start + self.duration
+    }
+
+    /// Скільки секунд джерела займає кліп.
+    pub fn source_len(&self) -> Time {
+        self.duration.scale(self.speed)
+    }
+
+    pub fn source_in(&self) -> Option<Time> {
+        match &self.kind {
+            ClipKind::Media { source_in, .. } => Some(*source_in),
+            ClipKind::Text { .. } => None,
+        }
+    }
+
+    pub fn asset(&self) -> Option<&str> {
+        match &self.kind {
+            ClipKind::Media { asset, .. } => Some(asset),
+            ClipKind::Text { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Track {
+    pub id: String,
+    pub kind: TrackKind,
+    pub name: String,
+    pub clips: Vec<Clip>,
+    #[serde(default)]
+    pub muted: bool,
+    #[serde(default)]
+    pub hidden: bool,
+}
+
+impl Track {
+    pub fn end(&self) -> Time {
+        self.clips.iter().map(|c| c.end()).max().unwrap_or(Time::ZERO)
+    }
+
+    pub fn sort(&mut self) {
+        self.clips.sort_by_key(|c| c.start);
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Marker {
+    pub id: String,
+    pub at: Time,
+    pub label: String,
+    pub origin: EditOrigin,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Project {
+    pub name: String,
+    pub settings: Settings,
+    pub media: Vec<MediaAsset>,
+    pub tracks: Vec<Track>,
+    pub markers: Vec<Marker>,
+    next_id: u64,
+}
+
+impl Default for Project {
+    fn default() -> Self {
+        Project::new("Новий проєкт")
+    }
+}
+
+impl Project {
+    /// Новий проєкт з однією відео-, однією аудіо- і однією текстовою доріжкою.
+    pub fn new(name: &str) -> Project {
+        let mut p = Project {
+            name: name.to_string(),
+            settings: Settings::default(),
+            media: vec![],
+            tracks: vec![],
+            markers: vec![],
+            next_id: 1,
+        };
+        for (kind, name) in [(TrackKind::Video, "Відео 1"), (TrackKind::Audio, "Аудіо 1"), (TrackKind::Text, "Текст 1")] {
+            let id = p.new_id("t");
+            p.tracks.push(Track { id, kind, name: name.into(), clips: vec![], muted: false, hidden: false });
+        }
+        p
+    }
+
+    /// Короткі ID (`c12`, `t3`, `m4`), зручні для людини та агента.
+    pub fn new_id(&mut self, prefix: &str) -> String {
+        let id = format!("{prefix}{}", self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    pub fn duration(&self) -> Time {
+        self.tracks.iter().map(|t| t.end()).max().unwrap_or(Time::ZERO)
+    }
+
+    pub fn asset(&self, id: &str) -> Option<&MediaAsset> {
+        self.media.iter().find(|m| m.id == id)
+    }
+
+    pub fn asset_mut(&mut self, id: &str) -> Option<&mut MediaAsset> {
+        self.media.iter_mut().find(|m| m.id == id)
+    }
+
+    pub fn track(&self, id: &str) -> Option<&Track> {
+        self.tracks.iter().find(|t| t.id == id)
+    }
+
+    pub fn track_mut(&mut self, id: &str) -> Option<&mut Track> {
+        self.tracks.iter_mut().find(|t| t.id == id)
+    }
+
+    /// Повертає (індекс доріжки, індекс кліпа).
+    pub fn find_clip(&self, id: &str) -> Option<(usize, usize)> {
+        for (ti, t) in self.tracks.iter().enumerate() {
+            if let Some(ci) = t.clips.iter().position(|c| c.id == id) {
+                return Some((ti, ci));
+            }
+        }
+        None
+    }
+
+    pub fn clip(&self, id: &str) -> Option<&Clip> {
+        self.find_clip(id).map(|(t, c)| &self.tracks[t].clips[c])
+    }
+
+    pub fn clip_mut(&mut self, id: &str) -> Option<&mut Clip> {
+        self.find_clip(id).map(move |(t, c)| &mut self.tracks[t].clips[c])
+    }
+
+    pub fn to_json(&self) -> serde_json::Result<String> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn from_json(s: &str) -> serde_json::Result<Project> {
+        serde_json::from_str(s)
+    }
+}

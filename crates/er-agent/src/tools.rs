@@ -1,0 +1,929 @@
+//! Інструменти агента. Кожен інструмент редагування — тонка обгортка над `er_core::Command`,
+//! тож агент робить рівно те, що може зробити людина кнопками, і все потрапляє в історію.
+
+use base64::Engine;
+use er_core::*;
+use schemars::{schema_for, JsonSchema};
+use serde::de::DeserializeOwned;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+const MAX_FRAMES: usize = 6;
+const FRAME_WIDTH: u32 = 512;
+
+pub struct ToolCtx {
+    pub editor: Arc<Mutex<Editor>>,
+    pub origin: EditOrigin,
+}
+
+/// Що інструмент просить зробити цикл агента.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Control {
+    Plan(Vec<String>),
+    Ask(String),
+    Finish(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct ToolResult {
+    /// Вміст `tool_result` для моделі.
+    pub content: Vec<Value>,
+    pub is_error: bool,
+    /// Короткий людський опис для стрічки дій.
+    pub summary: String,
+    /// ID змінених кліпів/доріжок — для підсвічування на таймлайні.
+    pub changed: Vec<String>,
+    pub control: Option<Control>,
+}
+
+impl ToolResult {
+    fn text(summary: impl Into<String>, body: impl Into<String>) -> ToolResult {
+        ToolResult { content: vec![json!({"type":"text","text": body.into()})], is_error: false, summary: summary.into(), changed: vec![], control: None }
+    }
+
+    fn error(msg: impl Into<String>) -> ToolResult {
+        let m = msg.into();
+        ToolResult { content: vec![json!({"type":"text","text": format!("Помилка: {m}")})], is_error: true, summary: format!("Помилка: {m}"), changed: vec![], control: None }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Аргументи інструментів. Час — у секундах (f64).
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize, JsonSchema)]
+pub struct Empty {}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct GetTimeline {
+    /// Початок діапазону таймлайну, секунди. За замовчуванням 0.
+    pub start_sec: Option<f64>,
+    /// Кінець діапазону, секунди. За замовчуванням — кінець проєкту.
+    pub end_sec: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AssetArg {
+    pub asset_id: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct GetTranscript {
+    pub asset_id: String,
+    pub start_sec: Option<f64>,
+    pub end_sec: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ViewFrames {
+    pub asset_id: String,
+    /// Моменти у файлі-джерелі (секунди), до 6 штук.
+    pub times_sec: Vec<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct PreviewFrames {
+    /// Моменти на таймлайні (секунди), до 6 штук.
+    pub times_sec: Vec<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AddClip {
+    pub track_id: String,
+    pub asset_id: String,
+    pub source_start_sec: f64,
+    pub source_end_sec: f64,
+    /// Де поставити кліп на таймлайні. Якщо не задано — в кінець доріжки.
+    pub timeline_start_sec: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SplitClip {
+    pub clip_id: String,
+    /// Точка розрізу на таймлайні (секунди), строго всередині кліпа.
+    pub at_sec: f64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct TrimClip {
+    pub clip_id: String,
+    /// Новий початок кліпа на таймлайні.
+    pub new_start_sec: Option<f64>,
+    /// Новий кінець кліпа на таймлайні.
+    pub new_end_sec: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct MoveClip {
+    pub clip_id: String,
+    pub start_sec: f64,
+    /// Інша доріжка того ж типу (необов'язково).
+    pub track_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct DeleteClips {
+    pub clip_ids: Vec<String>,
+    /// true — зсунути наступні кліпи вліво, щоб не лишилося дірки.
+    pub ripple: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CutRange {
+    /// Доріжка; якщо не задано — вирізати на всіх доріжках (синхронно відео, звук, текст).
+    pub track_id: Option<String>,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub ripple: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetSpeed {
+    pub clip_id: String,
+    /// 0.1 .. 10.0
+    pub speed: f64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetVolume {
+    pub clip_id: String,
+    /// 0.0 (тиша) .. 4.0; 1.0 — без змін.
+    pub volume: f32,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionArg {
+    None,
+    Dissolve,
+    FadeBlack,
+    SlideLeft,
+    SlideRight,
+    Zoom,
+    Wipe,
+    Blur,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AddTransition {
+    /// Кліп, ПЕРЕД яким (на його початку) ставиться перехід.
+    pub clip_id: String,
+    pub kind: TransitionArg,
+    /// Тривалість, секунди (типово 0.3–1.0).
+    pub duration_sec: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EffectArg {
+    /// Значення від -1 до 1 (0 — без змін).
+    Color { exposure: Option<f32>, contrast: Option<f32>, saturation: Option<f32>, temperature: Option<f32> },
+    Blur { radius: f32 },
+    Sharpen { amount: f32 },
+    Vignette { amount: f32 },
+    /// Плавне наближення (Ken Burns), масштаб 1.0 = без змін.
+    Zoom { from: f32, to: f32 },
+    BlackAndWhite,
+    /// Прибрати всі ефекти з кліпа.
+    ClearAll,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ApplyEffect {
+    pub clip_id: String,
+    pub effect: EffectArg,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum Position {
+    Top,
+    Center,
+    Bottom,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AddText {
+    pub start_sec: f64,
+    pub duration_sec: f64,
+    pub text: String,
+    pub position: Option<Position>,
+    /// Розмір шрифту для 1080p (типово 48; заголовки 72–110).
+    pub size: Option<f32>,
+    /// Напівпрозора плашка під текстом.
+    pub background: Option<bool>,
+    /// Текстова доріжка; якщо не задано — перша.
+    pub track_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct EditText {
+    pub clip_id: String,
+    pub text: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct GenerateCaptions {
+    pub asset_id: String,
+    /// Максимум символів у рядку субтитрів (типово 42).
+    pub max_chars: Option<usize>,
+    pub position: Option<Position>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RemoveSilences {
+    pub track_id: String,
+    /// Мінімальна тривалість паузи, яку прибираємо (типово 0.6 с).
+    pub min_sec: Option<f64>,
+    /// Скільки тиші лишити з кожного боку (типово 0.1 с).
+    pub padding_sec: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackKindArg {
+    Video,
+    Audio,
+    Text,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AddTrack {
+    pub kind: TrackKindArg,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetFormat {
+    /// "16:9", "9:16", "1:1" або "4:5".
+    pub aspect: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AddMarker {
+    pub at_sec: f64,
+    /// Нотатка для людини (що варто перевірити вручну).
+    pub label: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ProposePlan {
+    /// Кроки плану монтажу, коротко, мовою користувача.
+    pub steps: Vec<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AskUser {
+    pub question: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct Finish {
+    /// Підсумок для користувача: що зроблено і що варто перевірити.
+    pub summary: String,
+}
+
+// ---------------------------------------------------------------------------
+// Опис інструментів для API.
+// ---------------------------------------------------------------------------
+
+fn tool<T: JsonSchema>(name: &str, description: &str) -> Value {
+    let mut schema = serde_json::to_value(schema_for!(T)).unwrap();
+    if let Some(o) = schema.as_object_mut() {
+        o.remove("$schema");
+        o.remove("title");
+        o.remove("description");
+        o.entry("properties").or_insert(json!({}));
+    }
+    json!({"name": name, "description": description, "input_schema": schema, "eager_input_streaming": true})
+}
+
+pub fn definitions() -> Vec<Value> {
+    vec![
+        tool::<Empty>("get_project_summary", "Короткий стан проєкту: формат, тривалість, доріжки, кількість кліпів, медіа."),
+        tool::<GetTimeline>("get_timeline", "Кліпи на таймлайні в діапазоні: id, доріжка, межі на таймлайні, джерело, швидкість, ефекти, переходи, тексти."),
+        tool::<Empty>("list_media", "Список імпортованих файлів: id, назва, тривалість, чи є відео/звук, чи готовий аналіз."),
+        tool::<AssetArg>("get_media_analysis", "Аналіз файлу: сцени (межі та опис), ділянки тиші, кількість сегментів транскрипту."),
+        tool::<GetTranscript>("get_transcript", "Транскрипт мови файлу з таймкодами (сегменти)."),
+        tool::<ViewFrames>("view_frames", "Подивитися кадри файлу-джерела у вказані моменти (до 6 зображень)."),
+        tool::<PreviewFrames>("render_preview_frames", "Подивитися, як виглядає змонтований таймлайн у вказані моменти (до 6 кадрів). Використовуй для самоперевірки."),
+        tool::<AddClip>("add_clip", "Додати фрагмент файлу на відео- або аудіодоріжку."),
+        tool::<SplitClip>("split_clip", "Розрізати кліп у точці таймлайну на два."),
+        tool::<TrimClip>("trim_clip", "Змінити межі кліпа на таймлайні (обрізати початок/кінець)."),
+        tool::<MoveClip>("move_clip", "Перемістити кліп у часі або на іншу доріжку того ж типу."),
+        tool::<DeleteClips>("delete_clips", "Видалити кліпи; ripple=true зсуває наступні кліпи, щоб не було дірки."),
+        tool::<CutRange>("cut_range", "Вирізати відрізок таймлайну (з розрізанням кліпів на межах). Без track_id — на всіх доріжках одразу."),
+        tool::<SetSpeed>("set_speed", "Змінити швидкість кліпа (0.1–10). Тривалість на таймлайні зміниться."),
+        tool::<SetVolume>("set_volume", "Гучність кліпа (0–4, 1 = без змін)."),
+        tool::<AddTransition>("add_transition", "Поставити перехід на початку кліпа (kind=none прибирає перехід)."),
+        tool::<ApplyEffect>("apply_effect", "Додати ефект до кліпа або прибрати всі (clear_all)."),
+        tool::<AddText>("add_text", "Додати текст/титр на текстову доріжку."),
+        tool::<EditText>("edit_text", "Змінити текст текстового кліпа."),
+        tool::<GenerateCaptions>("generate_captions", "Створити субтитри з транскрипту файлу для кліпів цього файлу на першій відеодоріжці (з урахуванням нарізки та швидкості)."),
+        tool::<RemoveSilences>("remove_silences", "Прибрати паузи (тишу) з кліпів доріжки за даними аналізу, зі зсувом."),
+        tool::<AddTrack>("add_track", "Додати нову доріжку."),
+        tool::<SetFormat>("set_format", "Змінити пропорції кадру проєкту."),
+        tool::<AddMarker>("add_marker", "Поставити маркер з нотаткою для людини."),
+        tool::<ProposePlan>("propose_plan", "Показати користувачу план монтажу ПЕРЕД змінами. Викликай один раз на початку."),
+        tool::<AskUser>("ask_user", "Поставити користувачу коротке питання, якщо без відповіді неможливо продовжити."),
+        tool::<Finish>("finish", "Завершити роботу з підсумком. Викликай, коли монтаж готовий і перевірений."),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// Виконання.
+// ---------------------------------------------------------------------------
+
+fn t(s: f64) -> Time {
+    Time::from_secs(s)
+}
+
+fn r2(t: Time) -> f64 {
+    (t.secs() * 100.0).round() / 100.0
+}
+
+fn parse<T: DeserializeOwned>(input: &Value) -> Result<T, ToolResult> {
+    if let Some(raw) = input.get("__invalid_json") {
+        return Err(ToolResult::error(format!("некоректний JSON аргументів: {raw}")));
+    }
+    serde_json::from_value(input.clone()).map_err(|e| ToolResult::error(format!("неправильні аргументи: {e}")))
+}
+
+pub async fn execute(name: &str, input: &Value, ctx: &ToolCtx) -> ToolResult {
+    match run(name, input, ctx).await {
+        Ok(r) | Err(r) => r,
+    }
+}
+
+fn edit(ctx: &ToolCtx, cmd: Command) -> Result<ToolResult, ToolResult> {
+    let label = cmd.describe();
+    let mut ed = ctx.editor.lock().unwrap();
+    match ed.apply(cmd, ctx.origin) {
+        Ok(changed) => Ok(ToolResult {
+            content: vec![json!({"type":"text","text": format!("OK. {label}. Змінено: {}", changed.join(", "))})],
+            is_error: false,
+            summary: label,
+            changed,
+            control: None,
+        }),
+        Err(e) => Err(ToolResult::error(e.to_string())),
+    }
+}
+
+/// Кілька команд як послідовність; зупиняється на першій помилці.
+fn edit_many(ctx: &ToolCtx, cmds: Vec<Command>, summary: String) -> Result<ToolResult, ToolResult> {
+    let mut changed = vec![];
+    let mut ed = ctx.editor.lock().unwrap();
+    for c in cmds {
+        match ed.apply(c, ctx.origin) {
+            Ok(ch) => changed.extend(ch),
+            Err(e) => return Err(ToolResult::error(format!("{e} (частину змін уже застосовано: {})", changed.len()))),
+        }
+    }
+    Ok(ToolResult { content: vec![json!({"type":"text","text": format!("OK. {summary}")})], is_error: false, summary, changed, control: None })
+}
+
+async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, ToolResult> {
+    match name {
+        "get_project_summary" => {
+            let ed = ctx.editor.lock().unwrap();
+            Ok(ToolResult::text("Переглянув стан проєкту", project_summary(&ed.project).to_string()))
+        }
+        "get_timeline" => {
+            let a: GetTimeline = parse(input)?;
+            let ed = ctx.editor.lock().unwrap();
+            let p = &ed.project;
+            let s = t(a.start_sec.unwrap_or(0.0));
+            let e = a.end_sec.map(t).unwrap_or(p.duration());
+            Ok(ToolResult::text("Переглянув таймлайн", timeline_json(p, s, e).to_string()))
+        }
+        "list_media" => {
+            let ed = ctx.editor.lock().unwrap();
+            let v: Vec<Value> = ed
+                .project
+                .media
+                .iter()
+                .map(|m| {
+                    json!({"id": m.id, "name": m.name, "duration_sec": r2(m.duration), "video": m.has_video, "audio": m.has_audio,
+                       "size": format!("{}x{}", m.width, m.height), "scenes": m.analysis.scenes.len(), "transcript_segments": m.analysis.transcript.len()})
+                })
+                .collect();
+            Ok(ToolResult::text("Переглянув медіатеку", Value::Array(v).to_string()))
+        }
+        "get_media_analysis" => {
+            let a: AssetArg = parse(input)?;
+            let ed = ctx.editor.lock().unwrap();
+            let m = ed.project.asset(&a.asset_id).ok_or_else(|| ToolResult::error(format!("немає медіа {}", a.asset_id)))?;
+            let scenes: Vec<Value> = m.analysis.scenes.iter().map(|s| json!({"start": r2(s.start), "end": r2(s.end), "description": s.description})).collect();
+            let sil: Vec<Value> = m.analysis.silences.iter().map(|(a, b)| json!([r2(*a), r2(*b)])).collect();
+            Ok(ToolResult::text(
+                format!("Переглянув аналіз «{}»", m.name),
+                json!({"asset": m.id, "duration_sec": r2(m.duration), "scenes": scenes, "silences": sil, "transcript_segments": m.analysis.transcript.len()}).to_string(),
+            ))
+        }
+        "get_transcript" => {
+            let a: GetTranscript = parse(input)?;
+            let ed = ctx.editor.lock().unwrap();
+            let m = ed.project.asset(&a.asset_id).ok_or_else(|| ToolResult::error(format!("немає медіа {}", a.asset_id)))?;
+            if m.analysis.transcript.is_empty() {
+                return Err(ToolResult::error("транскрипту немає (розпізнавання мови не налаштоване або в файлі немає мови)"));
+            }
+            let s = t(a.start_sec.unwrap_or(0.0));
+            let e = a.end_sec.map(t).unwrap_or(m.duration);
+            let lines: Vec<String> = m
+                .analysis
+                .transcript
+                .iter()
+                .filter(|w| w.end > s && w.start < e)
+                .map(|w| format!("[{:.2}-{:.2}] {}", w.start.secs(), w.end.secs(), w.text))
+                .collect();
+            Ok(ToolResult::text(format!("Прочитав транскрипт «{}»", m.name), lines.join("\n")))
+        }
+        "view_frames" => {
+            let a: ViewFrames = parse(input)?;
+            let (path, name, dur) = {
+                let ed = ctx.editor.lock().unwrap();
+                let m = ed.project.asset(&a.asset_id).ok_or_else(|| ToolResult::error(format!("немає медіа {}", a.asset_id)))?;
+                if !m.has_video {
+                    return Err(ToolResult::error("у файлі немає відео"));
+                }
+                (PathBuf::from(&m.path), m.name.clone(), m.duration)
+            };
+            let times: Vec<f64> = a.times_sec.into_iter().take(MAX_FRAMES).map(|s| s.clamp(0.0, (dur.secs() - 0.05).max(0.0))).collect();
+            let jobs: Vec<(PathBuf, f64)> = times.iter().map(|s| (path.clone(), *s)).collect();
+            let content = frames_content(jobs).await?;
+            Ok(ToolResult { content, is_error: false, summary: format!("Подивився {} кадр(и) з «{name}»", times.len()), changed: vec![], control: None })
+        }
+        "render_preview_frames" => {
+            let a: PreviewFrames = parse(input)?;
+            let (jobs, notes) = {
+                let ed = ctx.editor.lock().unwrap();
+                let p = &ed.project;
+                let mut jobs = vec![];
+                let mut notes = vec![];
+                for s in a.times_sec.into_iter().take(MAX_FRAMES) {
+                    let at = t(s);
+                    match frame_source_at(p, at) {
+                        Some((path, src)) => jobs.push((path, src.secs())),
+                        None => notes.push(format!("{s:.2}s: чорний кадр (немає відео)")),
+                    }
+                    let texts: Vec<String> = p
+                        .tracks
+                        .iter()
+                        .filter(|tr| tr.kind == TrackKind::Text)
+                        .flat_map(|tr| tr.clips.iter())
+                        .filter(|c| c.start <= at && c.end() > at)
+                        .filter_map(|c| match &c.kind {
+                            ClipKind::Text { text, .. } => Some(format!("«{text}»")),
+                            _ => None,
+                        })
+                        .collect();
+                    if !texts.is_empty() {
+                        notes.push(format!("{s:.2}s: поверх кадру текст {}", texts.join(", ")));
+                    }
+                }
+                (jobs, notes)
+            };
+            let mut content = frames_content(jobs).await?;
+            if !notes.is_empty() {
+                content.push(json!({"type":"text","text": notes.join("\n")}));
+            }
+            Ok(ToolResult { content, is_error: false, summary: "Перевірив кадри змонтованого відео".into(), changed: vec![], control: None })
+        }
+        "add_clip" => {
+            let a: AddClip = parse(input)?;
+            edit(ctx, Command::AddClip { track: a.track_id, asset: a.asset_id, source_in: t(a.source_start_sec), source_out: t(a.source_end_sec), start: a.timeline_start_sec.map(t) })
+        }
+        "split_clip" => {
+            let a: SplitClip = parse(input)?;
+            edit(ctx, Command::SplitClip { clip: a.clip_id, at: t(a.at_sec) })
+        }
+        "trim_clip" => {
+            let a: TrimClip = parse(input)?;
+            edit(ctx, Command::TrimClip { clip: a.clip_id, start: a.new_start_sec.map(t), end: a.new_end_sec.map(t) })
+        }
+        "move_clip" => {
+            let a: MoveClip = parse(input)?;
+            edit(ctx, Command::MoveClip { clip: a.clip_id, track: a.track_id, start: t(a.start_sec) })
+        }
+        "delete_clips" => {
+            let a: DeleteClips = parse(input)?;
+            edit(ctx, Command::DeleteClips { clips: a.clip_ids, ripple: a.ripple })
+        }
+        "cut_range" => {
+            let a: CutRange = parse(input)?;
+            edit(ctx, Command::CutRange { track: a.track_id, start: t(a.start_sec), end: t(a.end_sec), ripple: a.ripple })
+        }
+        "set_speed" => {
+            let a: SetSpeed = parse(input)?;
+            edit(ctx, Command::SetSpeed { clip: a.clip_id, speed: a.speed })
+        }
+        "set_volume" => {
+            let a: SetVolume = parse(input)?;
+            edit(ctx, Command::SetVolume { clip: a.clip_id, volume: a.volume })
+        }
+        "add_transition" => {
+            let a: AddTransition = parse(input)?;
+            let kind = match a.kind {
+                TransitionArg::None => None,
+                TransitionArg::Dissolve => Some(TransitionKind::Dissolve),
+                TransitionArg::FadeBlack => Some(TransitionKind::FadeBlack),
+                TransitionArg::SlideLeft => Some(TransitionKind::SlideLeft),
+                TransitionArg::SlideRight => Some(TransitionKind::SlideRight),
+                TransitionArg::Zoom => Some(TransitionKind::Zoom),
+                TransitionArg::Wipe => Some(TransitionKind::Wipe),
+                TransitionArg::Blur => Some(TransitionKind::Blur),
+            };
+            let transition = kind.map(|kind| Transition { kind, duration: t(a.duration_sec.unwrap_or(0.5)) });
+            edit(ctx, Command::SetTransition { clip: a.clip_id, transition })
+        }
+        "apply_effect" => {
+            let a: ApplyEffect = parse(input)?;
+            let effect = match a.effect {
+                EffectArg::ClearAll => return edit(ctx, Command::ClearEffects { clip: a.clip_id }),
+                EffectArg::Color { exposure, contrast, saturation, temperature } => Effect::Color {
+                    exposure: exposure.unwrap_or(0.0).clamp(-1.0, 1.0),
+                    contrast: contrast.unwrap_or(0.0).clamp(-1.0, 1.0),
+                    saturation: saturation.unwrap_or(0.0).clamp(-1.0, 1.0),
+                    temperature: temperature.unwrap_or(0.0).clamp(-1.0, 1.0),
+                },
+                EffectArg::Blur { radius } => Effect::Blur { radius: radius.clamp(0.0, 50.0) },
+                EffectArg::Sharpen { amount } => Effect::Sharpen { amount: amount.clamp(0.0, 3.0) },
+                EffectArg::Vignette { amount } => Effect::Vignette { amount: amount.clamp(0.0, 1.0) },
+                EffectArg::Zoom { from, to } => Effect::Zoom { from: from.clamp(1.0, 3.0), to: to.clamp(1.0, 3.0) },
+                EffectArg::BlackAndWhite => Effect::BlackAndWhite,
+            };
+            edit(ctx, Command::AddEffect { clip: a.clip_id, effect })
+        }
+        "add_text" => {
+            let a: AddText = parse(input)?;
+            let track = match a.track_id {
+                Some(id) => id,
+                None => first_track(ctx, TrackKind::Text)?,
+            };
+            let style = TextStyle {
+                size: a.size.unwrap_or(48.0).clamp(12.0, 200.0),
+                background: a.background.unwrap_or(false),
+                y: pos_y(a.position.unwrap_or(Position::Bottom)),
+                ..Default::default()
+            };
+            edit(ctx, Command::AddText { track, start: t(a.start_sec), duration: t(a.duration_sec), text: a.text, style: Some(style) })
+        }
+        "edit_text" => {
+            let a: EditText = parse(input)?;
+            edit(ctx, Command::EditText { clip: a.clip_id, text: Some(a.text), style: None })
+        }
+        "generate_captions" => {
+            let a: GenerateCaptions = parse(input)?;
+            let cmds = {
+                let ed = ctx.editor.lock().unwrap();
+                captions_commands(&ed.project, &a.asset_id, a.max_chars.unwrap_or(42), pos_y(a.position.unwrap_or(Position::Bottom))).map_err(ToolResult::error)?
+            };
+            let n = cmds.len();
+            if n == 0 {
+                return Err(ToolResult::error("немає фрагментів мови в кліпах цього файлу на таймлайні"));
+            }
+            edit_many(ctx, cmds, format!("Додано {n} субтитрів"))
+        }
+        "remove_silences" => {
+            let a: RemoveSilences = parse(input)?;
+            let cmds = {
+                let ed = ctx.editor.lock().unwrap();
+                silence_cuts(&ed.project, &a.track_id, a.min_sec.unwrap_or(0.6), a.padding_sec.unwrap_or(0.1)).map_err(ToolResult::error)?
+            };
+            let n = cmds.len();
+            if n == 0 {
+                return Ok(ToolResult::text("Пауз для видалення не знайдено", "Пауз, довших за поріг, у кліпах доріжки немає."));
+            }
+            edit_many(ctx, cmds, format!("Прибрано {n} пауз"))
+        }
+        "add_track" => {
+            let a: AddTrack = parse(input)?;
+            let kind = match a.kind {
+                TrackKindArg::Video => TrackKind::Video,
+                TrackKindArg::Audio => TrackKind::Audio,
+                TrackKindArg::Text => TrackKind::Text,
+            };
+            edit(ctx, Command::AddTrack { kind, name: None })
+        }
+        "set_format" => {
+            let a: SetFormat = parse(input)?;
+            let (w, h) = match a.aspect.as_str() {
+                "16:9" => (1920, 1080),
+                "9:16" => (1080, 1920),
+                "1:1" => (1080, 1080),
+                "4:5" => (1080, 1350),
+                other => return Err(ToolResult::error(format!("невідомі пропорції {other}"))),
+            };
+            let mut s = ctx.editor.lock().unwrap().project.settings.clone();
+            s.width = w;
+            s.height = h;
+            edit(ctx, Command::SetSettings { settings: s })
+        }
+        "add_marker" => {
+            let a: AddMarker = parse(input)?;
+            edit(ctx, Command::AddMarker { at: t(a.at_sec), label: a.label })
+        }
+        "propose_plan" => {
+            let a: ProposePlan = parse(input)?;
+            let mut r = ToolResult::text("Склав план", "План показано користувачу.");
+            r.control = Some(Control::Plan(a.steps));
+            Ok(r)
+        }
+        "ask_user" => {
+            let a: AskUser = parse(input)?;
+            let mut r = ToolResult::text(format!("Питання: {}", a.question), "");
+            r.control = Some(Control::Ask(a.question));
+            Ok(r)
+        }
+        "finish" => {
+            let a: Finish = parse(input)?;
+            let mut r = ToolResult::text("Завершив роботу", "OK");
+            r.control = Some(Control::Finish(a.summary));
+            Ok(r)
+        }
+        other => Err(ToolResult::error(format!("невідомий інструмент {other}"))),
+    }
+}
+
+fn pos_y(p: Position) -> f32 {
+    match p {
+        Position::Top => 0.12,
+        Position::Center => 0.5,
+        Position::Bottom => 0.85,
+    }
+}
+
+fn first_track(ctx: &ToolCtx, kind: TrackKind) -> Result<String, ToolResult> {
+    let ed = ctx.editor.lock().unwrap();
+    ed.project.tracks.iter().find(|t| t.kind == kind).map(|t| t.id.clone()).ok_or_else(|| ToolResult::error("немає доріжки потрібного типу; додай її через add_track"))
+}
+
+async fn frames_content(jobs: Vec<(PathBuf, f64)>) -> Result<Vec<Value>, ToolResult> {
+    let results = tokio::task::spawn_blocking(move || {
+        jobs.into_iter().map(|(p, s)| (s, er_media::frames::grab_jpeg(&p, Time::from_secs(s), FRAME_WIDTH))).collect::<Vec<_>>()
+    })
+    .await
+    .map_err(|e| ToolResult::error(e.to_string()))?;
+    let mut content = vec![];
+    for (s, r) in results {
+        match r {
+            Ok(jpeg) => {
+                content.push(json!({"type":"text","text": format!("Кадр {s:.2}s:")}));
+                content.push(json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data": base64::engine::general_purpose::STANDARD.encode(jpeg)}}));
+            }
+            Err(e) => content.push(json!({"type":"text","text": format!("Кадр {s:.2}s: не вдалося отримати ({e})")})),
+        }
+    }
+    Ok(content)
+}
+
+/// Який файл і який момент джерела видно на таймлайні в момент `at` (верхня видима відеодоріжка).
+pub fn frame_source_at(p: &Project, at: Time) -> Option<(PathBuf, Time)> {
+    for tr in p.tracks.iter().rev().filter(|t| t.kind == TrackKind::Video && !t.hidden) {
+        if let Some(c) = tr.clips.iter().find(|c| c.start <= at && c.end() > at) {
+            if let ClipKind::Media { asset, source_in } = &c.kind {
+                let a = p.asset(asset)?;
+                if a.has_video {
+                    return Some((PathBuf::from(&a.path), *source_in + (at - c.start).scale(c.speed)));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn project_summary(p: &Project) -> Value {
+    json!({
+        "name": p.name,
+        "format": format!("{}x{} @ {:.3} fps", p.settings.width, p.settings.height, p.settings.fps()),
+        "duration_sec": r2(p.duration()),
+        "tracks": p.tracks.iter().map(|t| json!({"id": t.id, "kind": t.kind, "name": t.name, "clips": t.clips.len(), "end_sec": r2(t.end()), "muted": t.muted})).collect::<Vec<_>>(),
+        "media": p.media.iter().map(|m| json!({"id": m.id, "name": m.name, "duration_sec": r2(m.duration)})).collect::<Vec<_>>(),
+        "markers": p.markers.iter().map(|m| json!({"at": r2(m.at), "label": m.label})).collect::<Vec<_>>(),
+    })
+}
+
+pub fn timeline_json(p: &Project, s: Time, e: Time) -> Value {
+    let tracks: Vec<Value> = p
+        .tracks
+        .iter()
+        .map(|t| {
+            let clips: Vec<Value> = t
+                .clips
+                .iter()
+                .filter(|c| c.end() > s && c.start < e)
+                .map(|c| {
+                    let mut v = json!({"id": c.id, "start": r2(c.start), "end": r2(c.end())});
+                    match &c.kind {
+                        ClipKind::Media { asset, source_in } => {
+                            v["asset"] = json!(asset);
+                            v["source"] = json!([r2(*source_in), r2(*source_in + c.source_len())]);
+                        }
+                        ClipKind::Text { text, .. } => v["text"] = json!(text),
+                    }
+                    if (c.speed - 1.0).abs() > 1e-6 {
+                        v["speed"] = json!(c.speed);
+                    }
+                    if (c.volume - 1.0).abs() > 1e-6 && matches!(c.kind, ClipKind::Media { .. }) {
+                        v["volume"] = json!(c.volume);
+                    }
+                    if let Some(tr) = c.transition_in {
+                        v["transition_in"] = json!({"kind": tr.kind, "sec": r2(tr.duration)});
+                    }
+                    if !c.effects.is_empty() {
+                        v["effects"] = json!(c.effects);
+                    }
+                    if c.locked {
+                        v["locked_by_user"] = json!(true);
+                    }
+                    if c.origin == EditOrigin::User {
+                        v["edited_by"] = json!("user");
+                    }
+                    v
+                })
+                .collect();
+            json!({"track": t.id, "kind": t.kind, "clips": clips})
+        })
+        .collect();
+    json!({"range": [r2(s), r2(e)], "tracks": tracks})
+}
+
+/// Команди CutRange для пауз у кліпах доріжки. Ідемо з кінця, щоб координати не зсувались.
+pub fn silence_cuts(p: &Project, track: &str, min_sec: f64, pad: f64) -> Result<Vec<Command>, String> {
+    let tr = p.track(track).ok_or(format!("немає доріжки {track}"))?;
+    let mut ranges: Vec<(Time, Time)> = vec![];
+    for c in &tr.clips {
+        if c.locked {
+            continue;
+        }
+        let ClipKind::Media { asset, source_in } = &c.kind else { continue };
+        let Some(a) = p.asset(asset) else { continue };
+        let src_end = *source_in + c.source_len();
+        for (s0, s1) in &a.analysis.silences {
+            let s = (*s0 + t(pad)).max(*source_in);
+            let e = (*s1 - t(pad)).min(src_end);
+            if e - s < t(min_sec - 2.0 * pad).max(t(0.05)) {
+                continue;
+            }
+            // джерело -> таймлайн
+            let ts = c.start + (s - *source_in).scale(1.0 / c.speed);
+            let te = c.start + (e - *source_in).scale(1.0 / c.speed);
+            ranges.push((ts, te));
+        }
+    }
+    ranges.sort_by_key(|r| std::cmp::Reverse(r.0));
+    Ok(ranges.into_iter().map(|(s, e)| Command::CutRange { track: Some(track.to_string()), start: s, end: e, ripple: true }).collect())
+}
+
+/// Субтитри для кліпів файлу на першій відеодоріжці.
+pub fn captions_commands(p: &Project, asset: &str, max_chars: usize, y: f32) -> Result<Vec<Command>, String> {
+    let a = p.asset(asset).ok_or(format!("немає медіа {asset}"))?;
+    if a.analysis.transcript.is_empty() {
+        return Err("транскрипту немає".into());
+    }
+    let text_track = p.tracks.iter().find(|t| t.kind == TrackKind::Text).ok_or("немає текстової доріжки")?;
+    let vtrack = p.tracks.iter().find(|t| t.kind == TrackKind::Video).ok_or("немає відеодоріжки")?;
+    let style = TextStyle { y, background: true, ..Default::default() };
+    let mut out = vec![];
+    for c in &vtrack.clips {
+        let ClipKind::Media { asset: ca, source_in } = &c.kind else { continue };
+        if ca != asset {
+            continue;
+        }
+        let src_end = *source_in + c.source_len();
+        for w in &a.analysis.transcript {
+            let s = w.start.max(*source_in);
+            let e = w.end.min(src_end);
+            if e <= s {
+                continue;
+            }
+            let ts = c.start + (s - *source_in).scale(1.0 / c.speed);
+            let te = c.start + (e - *source_in).scale(1.0 / c.speed);
+            for (i, chunk) in wrap(&w.text, max_chars).iter().enumerate() {
+                let _ = i;
+                out.push((ts, te, chunk.clone()));
+            }
+        }
+    }
+    // Якщо сегмент розбито на кілька рядків — ділимо час порівну.
+    let mut cmds = vec![];
+    let mut i = 0;
+    while i < out.len() {
+        let (s, e, _) = out[i];
+        let group: Vec<_> = out[i..].iter().take_while(|x| x.0 == s && x.1 == e).cloned().collect();
+        let n = group.len() as i64;
+        let step = Time((e - s).0 / n);
+        for (k, (_, _, text)) in group.iter().enumerate() {
+            let st = s + Time(step.0 * k as i64);
+            let en = if k as i64 == n - 1 { e } else { st + step };
+            if en > st && !cmds.iter().any(|c: &Command| matches!(c, Command::AddText { start, .. } if *start == st)) {
+                cmds.push(Command::AddText { track: text_track.id.clone(), start: st, duration: en - st, text: text.clone(), style: Some(style.clone()) });
+            }
+        }
+        i += group.len();
+    }
+    // Прибираємо накладання з уже наявними текстами (не чіпаємо роботу людини).
+    cmds.retain(|c| match c {
+        Command::AddText { start, duration, .. } => !text_track.clips.iter().any(|x| x.start < *start + *duration && x.end() > *start),
+        _ => true,
+    });
+    Ok(cmds)
+}
+
+fn wrap(text: &str, max: usize) -> Vec<String> {
+    let mut lines = vec![];
+    let mut cur = String::new();
+    for w in text.split_whitespace() {
+        if !cur.is_empty() && cur.chars().count() + 1 + w.chars().count() > max {
+            lines.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(w);
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn setup() -> (ToolCtx, String, String) {
+        let mut e = Editor::new(Project::new("t"));
+        let mut asset = MediaAsset {
+            id: String::new(),
+            path: "/nonexistent.mp4".into(),
+            name: "a.mp4".into(),
+            duration: t(30.0),
+            has_video: true,
+            has_audio: true,
+            width: 1920,
+            height: 1080,
+            analysis: Default::default(),
+        };
+        asset.analysis.silences = vec![(t(5.0), t(7.0)), (t(20.0), t(20.3))];
+        asset.analysis.transcript = vec![
+            Word { start: t(1.0), end: t(4.0), text: "Привіт усім, сьогодні ми змонтуємо відео за допомогою агента".into() },
+            Word { start: t(8.0), end: t(9.0), text: "Поїхали".into() },
+        ];
+        let m = e.apply(Command::ImportMedia { asset }, EditOrigin::User).unwrap()[0].clone();
+        let v = e.project.tracks[0].id.clone();
+        (ToolCtx { editor: Arc::new(Mutex::new(e)), origin: EditOrigin::Agent { run: 1 } }, m, v)
+    }
+
+    #[test]
+    fn schemas_are_objects() {
+        let defs = definitions();
+        assert!(defs.len() > 20);
+        for d in defs {
+            assert_eq!(d["input_schema"]["type"], "object", "{}", d["name"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_tools_and_silences_and_captions() {
+        let (ctx, m, v) = setup();
+        let r = execute("add_clip", &json!({"track_id": v, "asset_id": m, "source_start_sec": 0.0, "source_end_sec": 10.0}), &ctx).await;
+        assert!(!r.is_error, "{:?}", r.content);
+        let r = execute("remove_silences", &json!({"track_id": v}), &ctx).await;
+        assert!(!r.is_error, "{:?}", r.content);
+        {
+            let ed = ctx.editor.lock().unwrap();
+            // 10 с мінус пауза 5.1–6.9 (1.8 с)
+            assert!((ed.project.duration().secs() - 8.2).abs() < 1e-6, "{}", ed.project.duration());
+            assert!(ed.project.tracks[0].clips.iter().all(|c| c.origin == EditOrigin::Agent { run: 1 }));
+        }
+        let r = execute("generate_captions", &json!({"asset_id": m}), &ctx).await;
+        assert!(!r.is_error, "{:?}", r.content);
+        let ed = ctx.editor.lock().unwrap();
+        let texts = &ed.project.tracks[2].clips;
+        assert!(texts.len() >= 3, "{}", texts.len());
+        // "Поїхали" у джерелі 8.0–9.0 після вирізання 1.8 с стоїть на 6.2–7.2.
+        let last = texts.last().unwrap();
+        assert!((last.start.secs() - 6.2).abs() < 1e-6, "{}", last.start);
+    }
+
+    #[tokio::test]
+    async fn errors_are_reported_not_panics() {
+        let (ctx, _m, _v) = setup();
+        let r = execute("split_clip", &json!({"clip_id": "c999", "at_sec": 1.0}), &ctx).await;
+        assert!(r.is_error);
+        let r = execute("split_clip", &json!({"clip": 1}), &ctx).await;
+        assert!(r.is_error);
+        let r = execute("split_clip", &json!({"__invalid_json": "{"}), &ctx).await;
+        assert!(r.is_error);
+        let r = execute("finish", &json!({"summary": "Готово"}), &ctx).await;
+        assert_eq!(r.control, Some(Control::Finish("Готово".into())));
+    }
+
+    #[test]
+    fn wraps() {
+        assert_eq!(wrap("один два три чотири", 9), vec!["один два", "три", "чотири"]);
+    }
+}
