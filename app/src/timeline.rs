@@ -1,13 +1,25 @@
-//! Таймлайн: лінійка, доріжки, кліпи, плейхед. Перетягування, обрізання країв, вибір.
+//! Таймлайн: лінійка, доріжки, кліпи з мініатюрами й хвилями, плейхед.
+//! Перетягування, обрізання країв, магніт (прилипання до країв і плейхеда), drag & drop з медіатеки.
 
-use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
-use er_core::{ClipKind, EditOrigin, Project, Time, TrackKind};
+use crate::media_cache::{MediaCache, WAVE_PER_SEC};
+use crate::theme::{self, icon};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
+use er_core::{Clip, ClipKind, EditOrigin, Project, Time, TrackKind};
 use std::collections::HashMap;
 use std::time::Instant;
 
-pub const HEADER_W: f32 = 110.0;
-const RULER_H: f32 = 24.0;
-const EDGE: f32 = 6.0;
+pub const HEADER_W: f32 = 132.0;
+const RULER_H: f32 = 26.0;
+const EDGE: f32 = 7.0;
+const SNAP_PX: f32 = 9.0;
+
+/// Вміст, який перетягують з медіатеки.
+#[derive(Clone)]
+pub struct MediaDrag {
+    pub asset: String,
+    pub has_video: bool,
+    pub duration: Time,
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum DragMode {
@@ -30,6 +42,7 @@ pub struct TimelineState {
     /// Пікселів на секунду.
     pub zoom: f32,
     pub scroll: f32,
+    pub snap: bool,
     drag: Option<Drag>,
     /// Підсвічування змінених кліпів (поки агент працює).
     pub flashes: HashMap<String, Instant>,
@@ -37,7 +50,7 @@ pub struct TimelineState {
 
 impl Default for TimelineState {
     fn default() -> Self {
-        TimelineState { zoom: 60.0, scroll: 0.0, drag: None, flashes: HashMap::new() }
+        TimelineState { zoom: 60.0, scroll: 0.0, snap: true, drag: None, flashes: HashMap::new() }
     }
 }
 
@@ -48,13 +61,18 @@ pub enum Action {
     Trim { clip: String, start: Option<Time>, end: Option<Time> },
     ToggleMute(String),
     ToggleHide(String),
+    Drop { asset: String, track: String, at: Time },
+    Split(String),
+    Duplicate(String),
+    Delete(String),
+    Lock(String, bool),
 }
 
 fn row_h(kind: TrackKind) -> f32 {
     match kind {
-        TrackKind::Video => 58.0,
-        TrackKind::Audio => 44.0,
-        TrackKind::Text => 34.0,
+        TrackKind::Video => 66.0,
+        TrackKind::Audio => 48.0,
+        TrackKind::Text => 30.0,
     }
 }
 
@@ -83,18 +101,46 @@ impl TimelineState {
         }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Project, playhead: Time, selected: Option<&str>, last_width: &mut f32) -> Vec<Action> {
+    /// Масштаб так, щоб увесь проєкт вліз у ширину.
+    pub fn fit(&mut self, duration: Time, width: f32) {
+        let view = (width - HEADER_W - 40.0).max(100.0);
+        self.zoom = (view / duration.secs().max(1.0) as f32).clamp(2.0, 800.0);
+        self.scroll = 0.0;
+    }
+
+    pub fn zoom_by(&mut self, factor: f32) {
+        let center = self.scroll / self.zoom;
+        self.zoom = (self.zoom * factor).clamp(2.0, 800.0);
+        self.scroll = (center * self.zoom).max(0.0);
+    }
+
+    /// Найближча точка прилипання в межах порогу (у пікселях).
+    fn snap_to(&self, t: Time, targets: &[Time]) -> Option<Time> {
+        if !self.snap {
+            return None;
+        }
+        targets
+            .iter()
+            .map(|x| (*x, ((x.secs() - t.secs()) as f32 * self.zoom).abs()))
+            .filter(|(_, d)| *d < SNAP_PX)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(x, _)| x)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn ui(&mut self, ui: &mut egui::Ui, p: &Project, playhead: Time, selected: Option<&str>, last_width: &mut f32, cache: &MediaCache) -> Vec<Action> {
         let mut actions = vec![];
-        let height: f32 = RULER_H + p.tracks.iter().map(|t| row_h(t.kind) + 2.0).sum::<f32>() + 8.0;
+        let height: f32 = RULER_H + p.tracks.iter().map(|t| row_h(t.kind) + 4.0).sum::<f32>() + 10.0;
         let width = ui.available_width();
         *last_width = width;
         let (rect, bg) = ui.allocate_exact_size(Vec2::new(width, height.max(ui.available_height())), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
         let left = rect.left() + HEADER_W;
         let fps = (p.settings.fps_num, p.settings.fps_den);
+        let frame_snap = |t: Time| t.snap_to_frame(fps.0, fps.1);
 
         // Масштаб і прокрутка колесом.
-        if bg.hovered() {
+        if bg.contains_pointer() {
             let (scroll, zoom_delta, modifiers) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers));
             if modifiers.ctrl || zoom_delta != 1.0 {
                 let anchor = ui.input(|i| i.pointer.hover_pos()).map(|p| p.x).unwrap_or(left);
@@ -107,43 +153,66 @@ impl TimelineState {
             }
         }
 
-        painter.rect_filled(rect, CornerRadius::ZERO, Color32::from_gray(24));
+        painter.rect_filled(rect, CornerRadius::ZERO, theme::BG);
 
         // Лінійка.
         let ruler = Rect::from_min_max(Pos2::new(left, rect.top()), Pos2::new(rect.right(), rect.top() + RULER_H));
-        painter.rect_filled(ruler, CornerRadius::ZERO, Color32::from_gray(34));
-        let step = nice_step(80.0 / self.zoom);
-        let first = (self.scroll / self.zoom / step).floor() * step;
+        painter.rect_filled(ruler, CornerRadius::ZERO, theme::PANEL);
+        let step = nice_step(90.0 / self.zoom);
+        let minor = step / 5.0;
+        let first = (self.scroll / self.zoom / minor).floor() * minor;
         let mut s = first;
+        let mut n = (first / minor).round() as i64;
         while self.x_of(Time::from_secs(s as f64), left) < rect.right() {
             let x = self.x_of(Time::from_secs(s as f64), left);
             if x >= left {
-                painter.line_segment([Pos2::new(x, ruler.bottom() - 8.0), Pos2::new(x, ruler.bottom())], Stroke::new(1.0, Color32::from_gray(120)));
-                painter.text(Pos2::new(x + 3.0, ruler.top() + 3.0), Align2::LEFT_TOP, format!("{}", Time::from_secs(s as f64)), FontId::proportional(11.0), Color32::from_gray(170));
+                let major = n % 5 == 0;
+                let h = if major { 10.0 } else { 4.0 };
+                painter.line_segment([Pos2::new(x, ruler.bottom() - h), Pos2::new(x, ruler.bottom())], Stroke::new(1.0, if major { theme::TEXT_FAINT } else { theme::BORDER }));
+                if major {
+                    painter.text(Pos2::new(x + 4.0, ruler.top() + 4.0), Align2::LEFT_TOP, ruler_label(s), FontId::proportional(10.5), theme::TEXT_DIM);
+                }
             }
-            s += step;
+            s += minor;
+            n += 1;
         }
         let ruler_resp = ui.interact(ruler, ui.scope_id().with("ruler"), Sense::click_and_drag());
         if ruler_resp.clicked() || ruler_resp.dragged() {
             if let Some(pos) = ruler_resp.interact_pointer_pos() {
-                actions.push(Action::Seek(self.t_of(pos.x, left).snap_to_frame(fps.0, fps.1)));
+                actions.push(Action::Seek(frame_snap(self.t_of(pos.x, left))));
             }
+        }
+        if ruler_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
 
         // Маркери.
         for m in &p.markers {
             let x = self.x_of(m.at, left);
             if x >= left && x <= rect.right() {
-                let col = if matches!(m.origin, EditOrigin::Agent { .. }) { Color32::from_rgb(190, 140, 255) } else { Color32::from_rgb(255, 200, 80) };
-                painter.add(egui::Shape::convex_polygon(vec![Pos2::new(x - 5.0, ruler.top()), Pos2::new(x + 5.0, ruler.top()), Pos2::new(x, ruler.top() + 9.0)], col, Stroke::NONE));
+                let col = if matches!(m.origin, EditOrigin::Agent { .. }) { theme::AGENT } else { theme::WARN };
+                painter.add(Shape::convex_polygon(vec![Pos2::new(x - 5.0, ruler.top()), Pos2::new(x + 5.0, ruler.top()), Pos2::new(x, ruler.top() + 9.0)], col, Stroke::NONE));
                 let r = Rect::from_center_size(Pos2::new(x, ruler.top() + 5.0), Vec2::splat(12.0));
                 ui.interact(r, ui.scope_id().with(&m.id), Sense::hover()).on_hover_text(&m.label);
             }
         }
 
+        // Точки прилипання: краї всіх кліпів, плейхед, початок.
+        let dragging = self.drag.as_ref().map(|d| d.clip.clone());
+        let mut targets: Vec<Time> = vec![Time::ZERO, playhead];
+        for t in &p.tracks {
+            for c in &t.clips {
+                if Some(&c.id) != dragging.as_ref() {
+                    targets.push(c.start);
+                    targets.push(c.end());
+                }
+            }
+        }
+        let mut snap_line: Option<Time> = None;
+
         // Доріжки.
         let pointer = ui.input(|i| i.pointer.interact_pos());
-        let mut y = ruler.bottom() + 2.0;
+        let mut y = ruler.bottom() + 4.0;
         let mut row_rects = vec![];
         let now = Instant::now();
         let mut clip_hit = false;
@@ -151,26 +220,38 @@ impl TimelineState {
             let h = row_h(tr.kind);
             let row = Rect::from_min_max(Pos2::new(left, y), Pos2::new(rect.right(), y + h));
             row_rects.push((ti, row));
-            painter.rect_filled(row, CornerRadius::ZERO, Color32::from_gray(if ti % 2 == 0 { 30 } else { 28 }));
+            painter.rect_filled(row, CornerRadius::ZERO, Color32::from_rgb(18, 19, 24));
 
             // Заголовок доріжки.
-            let head = Rect::from_min_max(Pos2::new(rect.left(), y), Pos2::new(left - 2.0, y + h));
-            painter.rect_filled(head, CornerRadius::same(3), Color32::from_gray(40));
-            painter.text(head.left_top() + Vec2::new(8.0, 6.0), Align2::LEFT_TOP, &tr.name, FontId::proportional(12.0), Color32::from_gray(210));
-            let btn = |i: f32| Rect::from_min_size(Pos2::new(head.left() + 8.0 + i * 40.0, head.bottom() - 20.0), Vec2::new(36.0, 16.0));
-            let (b1, b2) = (btn(0.0), btn(1.0));
-            if tr.kind != TrackKind::Text {
-                let r = ui.interact(b1, ui.scope_id().with(("mute", &tr.id)), Sense::click());
-                painter.text(b1.center(), Align2::CENTER_CENTER, if tr.muted { "M" } else { "звук" }, FontId::proportional(12.0), Color32::from_gray(200));
-                if r.on_hover_text("Вимкнути звук доріжки").clicked() {
-                    actions.push(Action::ToggleMute(tr.id.clone()));
-                }
-            }
+            let head = Rect::from_min_max(Pos2::new(rect.left() + 4.0, y), Pos2::new(left - 4.0, y + h));
+            painter.rect_filled(head, CornerRadius::same(6), theme::CARD);
+            let (glyph, accent) = match tr.kind {
+                TrackKind::Video => (icon::FILM_STRIP, theme::CLIP_VIDEO),
+                TrackKind::Audio => (icon::MUSIC_NOTES, theme::CLIP_AUDIO),
+                TrackKind::Text => (icon::TEXT_T, theme::CLIP_TEXT),
+            };
+            painter.rect_filled(Rect::from_min_size(head.left_top(), Vec2::new(3.0, h)), CornerRadius::same(2), accent);
+            let name_pos = if h > 40.0 { head.left_top() + Vec2::new(10.0, 7.0) } else { Pos2::new(head.left() + 10.0, head.center().y - 7.0) };
+            painter.text(name_pos, Align2::LEFT_TOP, format!("{glyph}  {}", tr.name), FontId::proportional(12.0), theme::TEXT);
+            let mut bx = head.right() - 24.0;
+            let by = if h > 40.0 { head.bottom() - 24.0 } else { head.center().y - 10.0 };
             if tr.kind != TrackKind::Audio {
-                let r = ui.interact(b2, ui.scope_id().with(("hide", &tr.id)), Sense::click());
-                painter.text(b2.center(), Align2::CENTER_CENTER, if tr.hidden { "прих." } else { "видно" }, FontId::proportional(12.0), Color32::from_gray(200));
-                if r.on_hover_text("Сховати доріжку").clicked() {
+                let b = Rect::from_min_size(Pos2::new(bx, by), Vec2::splat(20.0));
+                let r = ui.interact(b, ui.scope_id().with(("hide", &tr.id)), Sense::click());
+                let col = if r.hovered() { Color32::WHITE } else if tr.hidden { theme::ACCENT } else { theme::TEXT_DIM };
+                painter.text(b.center(), Align2::CENTER_CENTER, if tr.hidden { icon::EYE_SLASH } else { icon::EYE }, FontId::proportional(15.0), col);
+                if r.on_hover_text(if tr.hidden { "Показати доріжку" } else { "Сховати доріжку" }).clicked() {
                     actions.push(Action::ToggleHide(tr.id.clone()));
+                }
+                bx -= 24.0;
+            }
+            if tr.kind != TrackKind::Text {
+                let b = Rect::from_min_size(Pos2::new(bx, by), Vec2::splat(20.0));
+                let r = ui.interact(b, ui.scope_id().with(("mute", &tr.id)), Sense::click());
+                let col = if r.hovered() { Color32::WHITE } else if tr.muted { theme::ACCENT } else { theme::TEXT_DIM };
+                painter.text(b.center(), Align2::CENTER_CENTER, if tr.muted { icon::SPEAKER_X } else { icon::SPEAKER_HIGH }, FontId::proportional(15.0), col);
+                if r.on_hover_text(if tr.muted { "Увімкнути звук" } else { "Вимкнути звук доріжки" }).clicked() {
+                    actions.push(Action::ToggleMute(tr.id.clone()));
                 }
             }
 
@@ -179,67 +260,54 @@ impl TimelineState {
                 if let Some(d) = &self.drag {
                     if d.clip == c.id {
                         if let Some(pp) = pointer {
-                            match d.mode {
-                                DragMode::Move => {
-                                    let w = x1 - x0;
-                                    x0 = (pp.x - d.grab).max(left - self.scroll);
-                                    x1 = x0 + w;
-                                }
-                                DragMode::TrimLeft => x0 = pp.x.min(x1 - 4.0),
-                                DragMode::TrimRight => x1 = pp.x.max(x0 + 4.0),
-                            }
+                            let (start, end) = self.drag_result(d, pp.x, left, &targets, &mut snap_line);
+                            x0 = self.x_of(start, left);
+                            x1 = self.x_of(end, left);
                         }
                     }
                 }
                 if x1 < left || x0 > rect.right() {
                     continue;
                 }
-                let cr = Rect::from_min_max(Pos2::new(x0.max(left), y + 3.0), Pos2::new(x1.min(rect.right()), y + h - 3.0));
-                let base = match (&c.kind, tr.kind) {
-                    (ClipKind::Text { .. }, _) => Color32::from_rgb(170, 120, 40),
-                    (_, TrackKind::Audio) => Color32::from_rgb(40, 120, 90),
-                    _ => Color32::from_rgb(45, 95, 160),
-                };
-                painter.rect_filled(cr, CornerRadius::same(4), base);
-                if let Some(tr_in) = c.transition_in {
-                    let w = (tr_in.duration.secs() as f32 * self.zoom).min(cr.width());
-                    let tri = vec![cr.left_top(), Pos2::new(cr.left() + w, cr.top()), cr.left_bottom()];
-                    painter.add(egui::Shape::convex_polygon(tri, Color32::from_white_alpha(50), Stroke::NONE));
+                let full = Rect::from_min_max(Pos2::new(x0, y + 2.0), Pos2::new(x1, y + h - 2.0));
+                let cr = full.intersect(Rect::from_min_max(Pos2::new(left, y), Pos2::new(rect.right(), y + h)));
+                let ghost = self.drag.as_ref().map(|d| d.clip == c.id).unwrap_or(false);
+                self.paint_clip(&painter.with_clip_rect(cr), p, c, tr.kind, full, cache);
+                if ghost {
+                    painter.rect_filled(cr, CornerRadius::same(6), Color32::from_white_alpha(18));
                 }
-                // Рамка: агент — фіолетова, вибраний — біла, спалах — жовта.
+
+                // Рамка: спалах — жовта, вибраний — акцент, агент — фіолетова.
                 let flash = self.flashes.get(&c.id).map(|t| now.duration_since(*t).as_secs_f32()).filter(|s| *s < 1.6);
                 let stroke = if let Some(s) = flash {
                     Stroke::new(3.0, Color32::from_rgba_unmultiplied(255, 220, 60, (255.0 * (1.0 - s / 1.6)) as u8))
                 } else if selected == Some(c.id.as_str()) {
                     Stroke::new(2.0, Color32::WHITE)
                 } else if matches!(c.origin, EditOrigin::Agent { .. }) {
-                    Stroke::new(1.5, Color32::from_rgb(190, 140, 255))
+                    Stroke::new(1.5, theme::AGENT)
                 } else {
-                    Stroke::new(1.0, Color32::from_black_alpha(120))
+                    Stroke::new(1.0, Color32::from_black_alpha(160))
                 };
-                painter.rect_stroke(cr, CornerRadius::same(4), stroke, StrokeKind::Inside);
-                let label = match &c.kind {
-                    ClipKind::Media { asset, .. } => {
-                        let name = p.asset(asset).map(|a| a.name.as_str()).unwrap_or("?");
-                        if (c.speed - 1.0).abs() > 1e-6 { format!("{name} x{:.2}", c.speed) } else { name.to_string() }
+                painter.rect_stroke(cr, CornerRadius::same(6), stroke, StrokeKind::Inside);
+                if selected == Some(c.id.as_str()) {
+                    // Ручки обрізання.
+                    for hx in [cr.left() + 3.0, cr.right() - 3.0] {
+                        painter.line_segment([Pos2::new(hx, cr.center().y - 8.0), Pos2::new(hx, cr.center().y + 8.0)], Stroke::new(3.0, Color32::WHITE));
                     }
-                    ClipKind::Text { text, .. } => text.clone(),
-                };
-                let mut lbl = label;
-                if c.locked {
-                    lbl = format!("[замок] {lbl}");
                 }
-                if !c.effects.is_empty() {
-                    lbl = format!("[fx] {lbl}");
-                }
-                painter.with_clip_rect(cr.shrink(2.0)).text(cr.left_top() + Vec2::new(6.0, 4.0), Align2::LEFT_TOP, lbl, FontId::proportional(11.5), Color32::WHITE);
 
                 let resp = ui.interact(cr, ui.scope_id().with(("clip", &c.id)), Sense::click_and_drag());
                 let hover_x = resp.hover_pos().map(|p| p.x);
                 let near_l = hover_x.map(|x| x - cr.left() < EDGE).unwrap_or(false);
                 let near_r = hover_x.map(|x| cr.right() - x < EDGE).unwrap_or(false);
-                if resp.hovered() {
-                    ui.ctx().set_cursor_icon(if near_l || near_r { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::Grab });
+                if resp.hovered() && self.drag.is_none() {
+                    ui.ctx().set_cursor_icon(if c.locked {
+                        egui::CursorIcon::NotAllowed
+                    } else if near_l || near_r {
+                        egui::CursorIcon::ResizeHorizontal
+                    } else {
+                        egui::CursorIcon::Grab
+                    });
                 }
                 if resp.clicked() {
                     clip_hit = true;
@@ -252,8 +320,31 @@ impl TimelineState {
                     self.drag = Some(Drag { clip: c.id.clone(), mode, orig_start: c.start, orig_end: c.end(), track_idx: ti, grab });
                     actions.push(Action::Select(Some(c.id.clone())));
                 }
+                let id = c.id.clone();
+                let locked = c.locked;
+                resp.context_menu(|ui| {
+                    actions.push(Action::Select(Some(id.clone())));
+                    if ui.button(format!("{}  Розрізати під плейхедом", icon::SCISSORS)).clicked() {
+                        actions.push(Action::Split(id.clone()));
+                        ui.close();
+                    }
+                    if ui.button(format!("{}  Дублювати", icon::COPY)).clicked() {
+                        actions.push(Action::Duplicate(id.clone()));
+                        ui.close();
+                    }
+                    let (g, l) = if locked { (icon::LOCK_OPEN, "Розблокувати") } else { (icon::LOCK, "Заблокувати від агента") };
+                    if ui.button(format!("{g}  {l}")).clicked() {
+                        actions.push(Action::Lock(id.clone(), !locked));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button(egui::RichText::new(format!("{}  Видалити", icon::TRASH)).color(theme::ERR)).clicked() {
+                        actions.push(Action::Delete(id.clone()));
+                        ui.close();
+                    }
+                });
             }
-            y += h + 2.0;
+            y += h + 4.0;
         }
 
         // Завершення перетягування -> команда.
@@ -262,23 +353,25 @@ impl TimelineState {
             if released {
                 self.drag = None;
                 if let Some(pp) = pointer {
-                    let snap = |t: Time| t.snap_to_frame(fps.0, fps.1);
+                    let mut sl = None;
+                    let (start, end) = self.drag_result(&d, pp.x, left, &targets, &mut sl);
                     match d.mode {
                         DragMode::Move => {
-                            let start = snap(self.t_of(pp.x - d.grab, left));
                             let target = row_rects.iter().find(|(_, r)| r.y_range().contains(pp.y)).map(|(i, _)| *i);
-                            let track = target.filter(|i| *i != d.track_idx).map(|i| p.tracks[i].id.clone());
+                            let track = target.filter(|i| *i != d.track_idx && p.tracks[*i].kind == p.tracks[d.track_idx].kind).map(|i| p.tracks[i].id.clone());
                             if start != d.orig_start || track.is_some() {
                                 actions.push(Action::Move { clip: d.clip, track, start });
                             }
                         }
                         DragMode::TrimLeft => {
-                            let t = snap(self.t_of(pp.x, left)).min(d.orig_end - Time::from_secs(0.05));
-                            actions.push(Action::Trim { clip: d.clip, start: Some(t), end: None });
+                            if start != d.orig_start {
+                                actions.push(Action::Trim { clip: d.clip, start: Some(start), end: None });
+                            }
                         }
                         DragMode::TrimRight => {
-                            let t = snap(self.t_of(pp.x, left)).max(d.orig_start + Time::from_secs(0.05));
-                            actions.push(Action::Trim { clip: d.clip, start: None, end: Some(t) });
+                            if end != d.orig_end {
+                                actions.push(Action::Trim { clip: d.clip, start: None, end: Some(end) });
+                            }
                         }
                     }
                 }
@@ -287,20 +380,50 @@ impl TimelineState {
             }
         }
 
+        // Перетягування файлу з медіатеки.
+        if let Some(m) = bg.dnd_hover_payload::<MediaDrag>() {
+            if let Some(pp) = ui.input(|i| i.pointer.hover_pos()) {
+                let want = if m.has_video { TrackKind::Video } else { TrackKind::Audio };
+                let row = row_rects.iter().find(|(i, r)| r.y_range().contains(pp.y) && p.tracks[*i].kind == want).or_else(|| row_rects.iter().find(|(i, _)| p.tracks[*i].kind == want));
+                if let Some((i, r)) = row {
+                    let mut at = frame_snap(self.t_of(pp.x, left));
+                    if let Some(s) = self.snap_to(at, &targets) {
+                        at = s;
+                        snap_line = Some(s);
+                    }
+                    let x0 = self.x_of(at, left);
+                    let ghost = Rect::from_min_max(Pos2::new(x0, r.top() + 2.0), Pos2::new(x0 + m.duration.secs() as f32 * self.zoom, r.bottom() - 2.0));
+                    painter.rect_filled(ghost, CornerRadius::same(6), theme::ACCENT.gamma_multiply(0.35));
+                    painter.rect_stroke(ghost, CornerRadius::same(6), Stroke::new(1.5, theme::ACCENT), StrokeKind::Inside);
+                    if let Some(rel) = bg.dnd_release_payload::<MediaDrag>() {
+                        actions.push(Action::Drop { asset: rel.asset.clone(), track: p.tracks[*i].id.clone(), at });
+                    }
+                }
+            }
+        }
+
         // Клік по порожньому місцю: перемотка і зняття виділення.
         if bg.clicked() && !clip_hit {
             if let Some(pos) = bg.interact_pointer_pos() {
                 if pos.x > left {
-                    actions.push(Action::Seek(self.t_of(pos.x, left).snap_to_frame(fps.0, fps.1)));
+                    actions.push(Action::Seek(frame_snap(self.t_of(pos.x, left))));
                 }
             }
             actions.push(Action::Select(None));
         }
 
+        // Лінія прилипання.
+        if let Some(t) = snap_line {
+            let x = self.x_of(t, left);
+            painter.line_segment([Pos2::new(x, ruler.bottom()), Pos2::new(x, rect.bottom())], Stroke::new(1.0, theme::WARN));
+        }
+
         // Плейхед.
         let px = self.x_of(playhead, left);
         if px >= left && px <= rect.right() {
-            painter.line_segment([Pos2::new(px, rect.top()), Pos2::new(px, rect.bottom())], Stroke::new(2.0, Color32::from_rgb(255, 80, 80)));
+            painter.line_segment([Pos2::new(px, ruler.top()), Pos2::new(px, rect.bottom())], Stroke::new(1.5, theme::ACCENT));
+            let head = vec![Pos2::new(px - 6.0, ruler.top()), Pos2::new(px + 6.0, ruler.top()), Pos2::new(px + 6.0, ruler.top() + 8.0), Pos2::new(px, ruler.top() + 14.0), Pos2::new(px - 6.0, ruler.top() + 8.0)];
+            painter.add(Shape::convex_polygon(head, theme::ACCENT, Stroke::NONE));
         }
         if !self.flashes.is_empty() {
             self.flashes.retain(|_, t| now.duration_since(*t).as_secs_f32() < 1.6);
@@ -308,10 +431,180 @@ impl TimelineState {
         }
         actions
     }
+
+    /// Нові межі кліпа під час перетягування, з урахуванням кадрів і магніту.
+    fn drag_result(&self, d: &Drag, px: f32, left: f32, targets: &[Time], snap_line: &mut Option<Time>) -> (Time, Time) {
+        let len = d.orig_end - d.orig_start;
+        let min = Time::from_secs(0.05);
+        match d.mode {
+            DragMode::Move => {
+                let mut start = self.t_of(px - d.grab, left);
+                // Прилипання або початком, або кінцем — що ближче.
+                let by_start = self.snap_to(start, targets).map(|s| (s, s, (s - start).secs().abs()));
+                let by_end = self.snap_to(start + len, targets).map(|s| (s - len, s, (s - (start + len)).secs().abs()));
+                let best = match (by_start, by_end) {
+                    (Some(a), Some(b)) => Some(if a.2 <= b.2 { a } else { b }),
+                    (a, b) => a.or(b),
+                };
+                if let Some((st, line, _)) = best {
+                    start = st.max(Time::ZERO);
+                    *snap_line = Some(line);
+                }
+                (start, start + len)
+            }
+            DragMode::TrimLeft => {
+                let mut t = self.t_of(px, left);
+                if let Some(s) = self.snap_to(t, targets) {
+                    t = s;
+                    *snap_line = Some(s);
+                }
+                (t.min(d.orig_end - min), d.orig_end)
+            }
+            DragMode::TrimRight => {
+                let mut t = self.t_of(px, left);
+                if let Some(s) = self.snap_to(t, targets) {
+                    t = s;
+                    *snap_line = Some(s);
+                }
+                (d.orig_start, t.max(d.orig_start + min))
+            }
+        }
+    }
+
+    fn paint_clip(&self, painter: &egui::Painter, p: &Project, c: &Clip, kind: TrackKind, r: Rect, cache: &MediaCache) {
+        let rad = CornerRadius::same(6);
+        let base = match (&c.kind, kind) {
+            (ClipKind::Text { .. }, _) => theme::CLIP_TEXT,
+            (_, TrackKind::Audio) => theme::CLIP_AUDIO,
+            _ => theme::CLIP_VIDEO,
+        };
+        painter.rect_filled(r, rad, base);
+        let asset = match &c.kind {
+            ClipKind::Media { asset, .. } => p.asset(asset),
+            _ => None,
+        };
+        let source_in = match &c.kind {
+            ClipKind::Media { source_in, .. } => *source_in,
+            _ => Time::ZERO,
+        };
+        let clip_view = painter.clip_rect();
+
+        // Мініатюри: плитки по ширині кліпа.
+        let mut wave_rect = r.shrink2(Vec2::new(1.0, 3.0));
+        if let (Some(a), TrackKind::Video) = (asset, kind) {
+            if a.has_video {
+                let th = r.height() - if a.has_audio { 18.0 } else { 2.0 };
+                let strip = Rect::from_min_size(r.left_top() + Vec2::new(0.0, 1.0), Vec2::new(r.width(), th));
+                let tile_w = (th * 16.0 / 9.0).max(8.0);
+                let mut x = strip.left();
+                while x < strip.right() {
+                    if x + tile_w >= clip_view.left() && x <= clip_view.right() {
+                        let t_clip = Time::from_secs(((x - r.left()) / self.zoom) as f64);
+                        let src = source_in + t_clip.scale(c.speed);
+                        if let Some(tex) = cache.thumb_at(&a.path, src) {
+                            let tile = Rect::from_min_size(Pos2::new(x, strip.top()), Vec2::new(tile_w, th));
+                            painter.with_clip_rect(strip.intersect(clip_view)).image(tex.id(), tile, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::from_white_alpha(230));
+                        }
+                    }
+                    x += tile_w;
+                }
+                wave_rect = Rect::from_min_max(Pos2::new(r.left(), strip.bottom()), r.right_bottom() - Vec2::new(0.0, 1.0));
+            }
+        }
+
+        // Хвиля звуку.
+        if let Some(a) = asset.filter(|a| a.has_audio) {
+            if let Some(w) = cache.wave(&a.path) {
+                let mid = wave_rect.center().y;
+                let amp = wave_rect.height() * 0.48 * c.volume.clamp(0.0, 1.5);
+                let col = if kind == TrackKind::Audio { Color32::from_rgb(150, 240, 210) } else { Color32::from_rgb(170, 200, 255) };
+                let x_from = wave_rect.left().max(clip_view.left());
+                let x_to = wave_rect.right().min(clip_view.right());
+                let mut x = x_from;
+                while x < x_to {
+                    let t_clip = ((x - r.left()) / self.zoom) as f64;
+                    let src = source_in.secs() + t_clip * c.speed;
+                    let i0 = (src * WAVE_PER_SEC as f64) as usize;
+                    let i1 = (((src + c.speed / self.zoom as f64 * 2.0) * WAVE_PER_SEC as f64) as usize).max(i0 + 1);
+                    let v = w.get(i0..i1.min(w.len())).map(|s| s.iter().cloned().fold(0.0f32, f32::max)).unwrap_or(0.0);
+                    // Згасання.
+                    let tc = Time::from_secs(t_clip);
+                    let mut g = 1.0f32;
+                    if c.fade_in > Time::ZERO && tc < c.fade_in {
+                        g = (tc.secs() / c.fade_in.secs()) as f32;
+                    }
+                    if c.fade_out > Time::ZERO && tc > c.duration - c.fade_out {
+                        g = g.min(((c.duration - tc).secs() / c.fade_out.secs()) as f32);
+                    }
+                    let hgt = (v.sqrt() * amp * g.clamp(0.0, 1.0)).max(0.5);
+                    painter.line_segment([Pos2::new(x, mid - hgt), Pos2::new(x, mid + hgt)], Stroke::new(1.0, col.gamma_multiply(0.85)));
+                    x += 2.0;
+                }
+            }
+        }
+
+        // Згасання: затемнені трикутники.
+        for (len, at_start) in [(c.fade_in, true), (c.fade_out, false)] {
+            if len > Time::ZERO {
+                let w = (len.secs() as f32 * self.zoom).min(r.width());
+                let tri = if at_start {
+                    vec![r.left_top(), Pos2::new(r.left() + w, r.top()), r.left_bottom()]
+                } else {
+                    vec![Pos2::new(r.right() - w, r.top()), r.right_top(), r.right_bottom()]
+                };
+                painter.add(Shape::convex_polygon(tri, Color32::from_black_alpha(90), Stroke::new(1.0, Color32::from_white_alpha(60))));
+            }
+        }
+        // Перехід на вході.
+        if let Some(tr) = c.transition_in {
+            let w = (tr.duration.secs() as f32 * self.zoom).min(r.width());
+            let tr_rect = Rect::from_min_size(r.left_top(), Vec2::new(w, r.height()));
+            painter.rect_filled(tr_rect, CornerRadius::same(6), theme::ACCENT.gamma_multiply(0.35));
+            if w > 16.0 {
+                painter.text(tr_rect.center(), Align2::CENTER_CENTER, icon::ARROWS_LEFT_RIGHT, FontId::proportional(13.0), Color32::WHITE);
+            }
+        }
+
+        // Підпис у темній «пігулці».
+        let mut label = match &c.kind {
+            ClipKind::Media { .. } => asset.map(|a| a.name.clone()).unwrap_or_else(|| "?".into()),
+            ClipKind::Text { text, .. } => format!("{}  {}", icon::TEXT_T, text.replace('\n', " ")),
+        };
+        if (c.speed - 1.0).abs() > 1e-6 {
+            label = format!("{}{:.2}x  {label}", icon::GAUGE, c.speed);
+        }
+        if !c.effects.is_empty() {
+            label = format!("{} {label}", icon::MAGIC_WAND);
+        }
+        if c.locked {
+            label = format!("{} {label}", icon::LOCK);
+        }
+        if r.width() > 24.0 {
+            let font = FontId::proportional(11.0);
+            let galley = painter.layout_no_wrap(label, font, Color32::WHITE);
+            let pos = Pos2::new(r.left().max(clip_view.left()) + 5.0, r.top() + 3.0);
+            let bgr = Rect::from_min_size(pos, galley.size() + Vec2::new(8.0, 2.0)).intersect(r.shrink(2.0));
+            if kind != TrackKind::Text {
+                painter.rect_filled(bgr, CornerRadius::same(4), Color32::from_black_alpha(150));
+            }
+            painter.with_clip_rect(r.shrink(2.0).intersect(clip_view)).galley(pos + Vec2::new(4.0, 1.0), galley, Color32::WHITE);
+        }
+    }
+}
+
+fn ruler_label(s: f32) -> String {
+    let total = s.max(0.0);
+    let m = (total / 60.0).floor();
+    let sec = total - m * 60.0;
+    if (sec - sec.round()).abs() < 1e-3 {
+        format!("{m:.0}:{:02.0}", sec)
+    } else {
+        format!("{m:.0}:{:04.1}", sec)
+    }
 }
 
 fn nice_step(min_secs: f32) -> f32 {
-    for s in [0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0] {
+    for s in [0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0] {
         if s >= min_secs {
             return s;
         }

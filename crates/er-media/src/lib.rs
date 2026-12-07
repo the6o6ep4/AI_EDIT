@@ -6,6 +6,7 @@
 
 pub mod analyze;
 pub mod export;
+pub mod filters;
 pub mod frames;
 pub mod probe;
 
@@ -37,7 +38,7 @@ fn find_bin(env: &str, name: &str) -> PathBuf {
 }
 
 /// Створює `Command` без вікна консолі на Windows.
-pub(crate) fn command(bin: PathBuf) -> std::process::Command {
+pub fn command(bin: PathBuf) -> std::process::Command {
     #[allow(unused_mut)]
     let mut c = std::process::Command::new(bin);
     #[cfg(windows)]

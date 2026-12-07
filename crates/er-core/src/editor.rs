@@ -8,6 +8,8 @@ use std::time::SystemTime;
 #[derive(Clone, Debug)]
 struct Snapshot {
     label: String,
+    /// Ключ злиття: послідовні зміни з тим самим ключем (рух повзунка) — один крок історії.
+    merge: Option<String>,
     origin: EditOrigin,
     before: Project,
 }
@@ -57,11 +59,23 @@ impl Editor {
 
     /// Застосовує команду атомарно: якщо вона не пройшла перевірку, проєкт не змінюється.
     pub fn apply(&mut self, cmd: Command, origin: EditOrigin) -> Result<Vec<String>, EditError> {
+        self.apply_merged(cmd, origin, None)
+    }
+
+    /// Як `apply`, але зміни з однаковим `merge` поспіль об'єднуються в один крок undo
+    /// (для повзунків, які змінюють значення в реальному часі).
+    pub fn apply_merged(&mut self, cmd: Command, origin: EditOrigin, merge: Option<&str>) -> Result<Vec<String>, EditError> {
         let mut next = self.project.clone();
         let changed = cmd.apply(&mut next, origin)?;
         let label = cmd.describe();
         let before = std::mem::replace(&mut self.project, next);
-        self.undo.push(Snapshot { label: label.clone(), origin, before });
+        let same = merge.is_some() && self.redo.is_empty() && self.undo.last().map(|s| s.merge.as_deref() == merge && s.origin == origin).unwrap_or(false);
+        if same {
+            self.undo.last_mut().unwrap().label = label.clone();
+            self.touch();
+            return Ok(changed);
+        }
+        self.undo.push(Snapshot { label: label.clone(), merge: merge.map(String::from), origin, before });
         if self.undo.len() > self.max_undo {
             self.undo.remove(0);
         }
@@ -83,7 +97,7 @@ impl Editor {
         let s = self.undo.pop()?;
         let after = std::mem::replace(&mut self.project, s.before);
         let label = s.label.clone();
-        self.redo.push(Snapshot { label: s.label, origin: s.origin, before: after });
+        self.redo.push(Snapshot { label: s.label, merge: None, origin: s.origin, before: after });
         self.touch();
         Some(label)
     }
@@ -92,7 +106,7 @@ impl Editor {
         let s = self.redo.pop()?;
         let before = std::mem::replace(&mut self.project, s.before);
         let label = s.label.clone();
-        self.undo.push(Snapshot { label: s.label, origin: s.origin, before });
+        self.undo.push(Snapshot { label: s.label, merge: None, origin: s.origin, before });
         self.touch();
         Some(label)
     }
@@ -129,7 +143,7 @@ impl Editor {
         let Some(run) = self.active_run.take() else { return false };
         let label = format!("Відкат запуску агента #{}", run.run);
         let before = std::mem::replace(&mut self.project, run.before);
-        self.undo.push(Snapshot { label: label.clone(), origin: EditOrigin::User, before });
+        self.undo.push(Snapshot { label: label.clone(), merge: None, origin: EditOrigin::User, before });
         self.redo.clear();
         self.log.push(LogEntry { label, origin: EditOrigin::User, changed: vec![], at: SystemTime::now() });
         self.touch();
@@ -264,6 +278,45 @@ mod tests {
         // Відкат теж можна скасувати.
         e.undo();
         assert_eq!(e.project.track(&v).unwrap().clips.len(), 2);
+    }
+
+    #[test]
+    fn duplicate_fades_framing() {
+        let (mut e, m, v) = setup();
+        let c1 = add(&mut e, &m, &v, 0.0, 4.0);
+        let c2 = add(&mut e, &m, &v, 4.0, 6.0);
+        let d = e.apply(Command::DuplicateClip { clip: c1.clone() }, EditOrigin::User).unwrap()[0].clone();
+        // Місце після c1 зайняте c2 -> копія йде в кінець.
+        assert_eq!(e.project.clip(&d).unwrap().start, Time::from_secs(6.0));
+        let d2 = e.apply(Command::DuplicateClip { clip: d.clone() }, EditOrigin::User).unwrap()[0].clone();
+        assert_eq!(e.project.clip(&d2).unwrap().start, Time::from_secs(10.0));
+        assert!(e.apply(Command::SetFades { clip: c2.clone(), fade_in: Time::from_secs(1.5), fade_out: Time::from_secs(1.0) }, EditOrigin::User).is_err());
+        e.apply(Command::SetFades { clip: c2.clone(), fade_in: Time::from_secs(0.5), fade_out: Time::from_secs(0.5) }, EditOrigin::User).unwrap();
+        let f = Framing { mode: FitMode::Fill, zoom: 1.2, pan_x: 3.0, pan_y: 0.0 };
+        e.apply(Command::SetFraming { clip: c2.clone(), framing: f }, EditOrigin::User).unwrap();
+        assert_eq!(e.project.clip(&c2).unwrap().framing.pan_x, 1.0);
+        // Старі проєкти без нових полів читаються.
+        let old = r#"{"id":"c1","kind":{"type":"text","text":"x","style":{"size":48.0,"color":[255,255,255,255],"outline":true,"background":false,"y":0.85,"highlight_words":false}},"start":0,"duration":10,"speed":1.0,"volume":1.0,"opacity":1.0,"transition_in":null}"#;
+        let c: Clip = serde_json::from_str(old).unwrap();
+        assert!(c.framing.is_default());
+    }
+
+    #[test]
+    fn merged_slider_edits_are_one_undo_step() {
+        let (mut e, m, v) = setup();
+        let c = add(&mut e, &m, &v, 0.0, 4.0);
+        for vol in [0.9, 0.7, 0.5] {
+            e.apply_merged(Command::SetVolume { clip: c.clone(), volume: vol }, EditOrigin::User, Some("vol")).unwrap();
+        }
+        assert_eq!(e.project.clip(&c).unwrap().volume, 0.5);
+        e.undo();
+        assert_eq!(e.project.clip(&c).unwrap().volume, 1.0);
+        e.apply(Command::AddEffect { clip: c.clone(), effect: Effect::BlackAndWhite }, EditOrigin::User).unwrap();
+        e.apply(Command::AddEffect { clip: c.clone(), effect: Effect::Blur { radius: 2.0 } }, EditOrigin::User).unwrap();
+        e.apply(Command::UpdateEffect { clip: c.clone(), index: 1, effect: Effect::Blur { radius: 5.0 } }, EditOrigin::User).unwrap();
+        e.apply(Command::RemoveEffect { clip: c.clone(), index: 0 }, EditOrigin::User).unwrap();
+        assert_eq!(e.project.clip(&c).unwrap().effects, vec![Effect::Blur { radius: 5.0 }]);
+        assert!(e.apply(Command::RemoveEffect { clip: c, index: 3 }, EditOrigin::User).is_err());
     }
 
     #[test]

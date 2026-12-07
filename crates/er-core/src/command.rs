@@ -43,7 +43,15 @@ pub enum Command {
     SetTransition { clip: String, transition: Option<Transition> },
     AddEffect { clip: String, effect: Effect },
     ClearEffects { clip: String },
+    /// Замінити параметри ефекту за індексом.
+    UpdateEffect { clip: String, index: usize, effect: Effect },
+    RemoveEffect { clip: String, index: usize },
     SetClipLocked { clip: String, locked: bool },
+    /// Плавна поява / згасання звуку кліпа.
+    SetFades { clip: String, fade_in: Time, fade_out: Time },
+    SetFraming { clip: String, framing: Framing },
+    /// Копія кліпа одразу після нього (або в кінці доріжки, якщо місця немає).
+    DuplicateClip { clip: String },
     AddMarker { at: Time, label: String },
     RemoveMarker { marker: String },
     SetSettings { settings: Settings },
@@ -78,7 +86,12 @@ impl Command {
             },
             AddEffect { clip, effect } => format!("Ефект {} на {clip}", effect_name(effect)),
             ClearEffects { clip } => format!("Прибрано ефекти з {clip}"),
+            UpdateEffect { clip, effect, .. } => format!("Налаштовано {} на {clip}", effect_name(effect)),
+            RemoveEffect { clip, .. } => format!("Прибрано ефект з {clip}"),
             SetClipLocked { clip, locked } => format!("{} {clip}", if *locked { "Заблоковано" } else { "Розблоковано" }),
+            SetFades { clip, .. } => format!("Згасання звуку {clip}"),
+            SetFraming { clip, framing } => format!("Кадрування {clip} ({:?}, x{:.2})", framing.mode, framing.zoom),
+            DuplicateClip { clip } => format!("Дубльовано {clip}"),
             AddMarker { at, label } => format!("Маркер «{}» на {at}", short(label)),
             RemoveMarker { marker } => format!("Видалено маркер {marker}"),
             SetSettings { settings } => format!("Формат {}x{}", settings.width, settings.height),
@@ -140,6 +153,9 @@ impl Command {
                     transition_in: None,
                     origin,
                     locked: false,
+                    fade_in: Time::ZERO,
+                    fade_out: Time::ZERO,
+                    framing: Framing::default(),
                 };
                 let t = p.track_mut(track).unwrap();
                 t.clips.push(clip);
@@ -167,6 +183,9 @@ impl Command {
                     transition_in: None,
                     origin,
                     locked: false,
+                    fade_in: Time::ZERO,
+                    fade_out: Time::ZERO,
+                    framing: Framing::default(),
                 };
                 let t = p.track_mut(track).unwrap();
                 t.clips.push(clip);
@@ -319,9 +338,59 @@ impl Command {
                 c.origin = origin;
                 vec![clip.clone()]
             }
+            UpdateEffect { clip, index, effect } => {
+                let c = editable(p, clip)?;
+                let slot = c.effects.get_mut(*index).ok_or_else(|| EditError::Invalid(format!("немає ефекту #{index}")))?;
+                *slot = effect.clone();
+                c.origin = origin;
+                vec![clip.clone()]
+            }
+            RemoveEffect { clip, index } => {
+                let c = editable(p, clip)?;
+                if *index >= c.effects.len() {
+                    return Err(EditError::Invalid(format!("немає ефекту #{index}")));
+                }
+                c.effects.remove(*index);
+                c.origin = origin;
+                vec![clip.clone()]
+            }
             SetClipLocked { clip, locked } => {
                 p.clip_mut(clip).ok_or_else(|| nf(clip))?.locked = *locked;
                 vec![clip.clone()]
+            }
+            SetFades { clip, fade_in, fade_out } => {
+                let c = editable(p, clip)?;
+                if *fade_in < Time::ZERO || *fade_out < Time::ZERO || *fade_in + *fade_out > c.duration {
+                    return Err(EditError::Invalid("згасання довші за кліп".into()));
+                }
+                c.fade_in = *fade_in;
+                c.fade_out = *fade_out;
+                c.origin = origin;
+                vec![clip.clone()]
+            }
+            SetFraming { clip, framing } => {
+                let c = editable(p, clip)?;
+                if !(0.1..=5.0).contains(&framing.zoom) {
+                    return Err(EditError::Invalid("масштаб має бути від 0.1 до 5".into()));
+                }
+                c.framing = Framing { pan_x: framing.pan_x.clamp(-1.0, 1.0), pan_y: framing.pan_y.clamp(-1.0, 1.0), ..*framing };
+                c.origin = origin;
+                vec![clip.clone()]
+            }
+            DuplicateClip { clip } => {
+                let (ti, ci) = p.find_clip(clip).ok_or_else(|| nf(clip))?;
+                let id = p.new_id("c");
+                let track = &mut p.tracks[ti];
+                let mut copy = track.clips[ci].clone();
+                copy.id = id.clone();
+                copy.origin = origin;
+                copy.locked = false;
+                let after = track.clips[ci].end();
+                let free = !track.clips.iter().any(|c| c.start < after + copy.duration && c.end() > after);
+                copy.start = if free { after } else { track.end() };
+                track.clips.push(copy);
+                track.sort();
+                vec![id]
             }
             AddMarker { at, label } => {
                 let id = p.new_id("k");

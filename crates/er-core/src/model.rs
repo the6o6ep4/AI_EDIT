@@ -105,6 +105,39 @@ pub enum Effect {
     BlackAndWhite,
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FitMode {
+    /// Вписати весь кадр (з полями).
+    #[default]
+    Fit,
+    /// Заповнити кадр (з обрізанням країв) — напр. 16:9 у 9:16.
+    Fill,
+}
+
+/// Кадрування: вписування, масштаб і зсув зображення в кадрі.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Framing {
+    pub mode: FitMode,
+    /// 1.0 = без масштабування.
+    pub zoom: f32,
+    /// Зсув -1..1 по горизонталі та вертикалі (0 = центр).
+    pub pan_x: f32,
+    pub pan_y: f32,
+}
+
+impl Default for Framing {
+    fn default() -> Self {
+        Framing { mode: FitMode::Fit, zoom: 1.0, pan_x: 0.0, pan_y: 0.0 }
+    }
+}
+
+impl Framing {
+    pub fn is_default(&self) -> bool {
+        *self == Framing::default()
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TextStyle {
     pub size: f32,
@@ -147,6 +180,13 @@ pub struct Clip {
     pub origin: EditOrigin,
     #[serde(default)]
     pub locked: bool,
+    /// Плавна поява/згасання звуку.
+    #[serde(default)]
+    pub fade_in: Time,
+    #[serde(default)]
+    pub fade_out: Time,
+    #[serde(default)]
+    pub framing: Framing,
 }
 
 impl Clip {

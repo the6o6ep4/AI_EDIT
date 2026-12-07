@@ -1,9 +1,15 @@
-//! Головне вікно: меню, медіатека, інспектор, прев'ю, таймлайн, панель агента.
+//! Головне вікно: стан програми, логіка, розкладка. Панелі — у `panels`, вікна — у `windows`.
 
+mod panels;
+mod windows;
+
+use crate::audio::AudioPlayer;
+use crate::media_cache::MediaCache;
 use crate::preview::Preview;
 use crate::secrets;
+use crate::theme;
 use crate::timeline::{self, TimelineState};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui;
 use er_agent::{AgentConfig, AgentEvent, AgentHandle, ClaudeClient, RunMode, UserReply};
 use er_core::*;
 use er_media::analyze::WhisperConfig;
@@ -35,6 +41,8 @@ pub struct Prefs {
     pub whisper_bin: String,
     pub whisper_model: String,
     pub whisper_lang: String,
+    pub preview_audio: bool,
+    pub transition_secs: f32,
 }
 
 impl Default for Prefs {
@@ -50,6 +58,8 @@ impl Default for Prefs {
             whisper_bin: String::new(),
             whisper_model: String::new(),
             whisper_lang: "auto".into(),
+            preview_audio: true,
+            transition_secs: 0.5,
         }
     }
 }
@@ -104,6 +114,20 @@ enum Awaiting {
     Ask(String),
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum LeftTab {
+    Media,
+    Text,
+    Effects,
+    Transitions,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RightTab {
+    Agent,
+    Props,
+}
+
 #[derive(Default)]
 struct AgentUi {
     handle: Option<AgentHandle>,
@@ -145,12 +169,18 @@ pub struct EditRoomApp {
     agent: AgentUi,
     seen_rev: u64,
     insp_text: (String, String),
+    left_tab: LeftTab,
+    right_tab: RightTab,
+    cache: MediaCache,
+    audio: AudioPlayer,
+    /// Ревізія проєкту, з якою запущено звук (перезапуск після змін).
+    audio_rev: u64,
 }
 
 impl EditRoomApp {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let prefs: Prefs = cc.storage.and_then(|s| eframe::get_value(s, "prefs")).unwrap_or_default();
-        setup_style(&cc.egui_ctx);
+        theme::setup(&cc.egui_ctx);
         let (jobs_tx, jobs_rx) = channel();
         // Аргумент командного рядка: файл проєкту *.erproj.
         let arg_path = std::env::args().nth(1).map(PathBuf::from).filter(|p| p.extension().map(|e| e == "erproj").unwrap_or(false));
@@ -187,6 +217,11 @@ impl EditRoomApp {
             agent: AgentUi::default(),
             seen_rev: u64::MAX,
             insp_text: (String::new(), String::new()),
+            left_tab: LeftTab::Media,
+            right_tab: RightTab::Agent,
+            cache: MediaCache::new(),
+            audio: AudioPlayer::new(),
+            audio_rev: 0,
         }
     }
 
@@ -194,12 +229,96 @@ impl EditRoomApp {
         self.toast = Some((msg.into(), Instant::now(), error));
     }
 
-    fn apply(&mut self, cmd: Command) {
+    fn apply(&mut self, cmd: Command) -> bool {
         let r = self.editor.lock().unwrap().apply(cmd, EditOrigin::User);
         match r {
-            Ok(changed) => self.timeline.flash(&changed),
+            Ok(changed) => {
+                self.timeline.flash(&changed);
+                true
+            }
+            Err(e) => {
+                self.toast(e.to_string(), true);
+                false
+            }
+        }
+    }
+
+    /// Зміна з повзунка: поспіль — один крок undo.
+    fn apply_live(&mut self, cmd: Command, key: &str) {
+        let r = self.editor.lock().unwrap().apply_merged(cmd, EditOrigin::User, Some(key));
+        if let Err(e) = r {
+            self.toast(e.to_string(), true);
+        }
+    }
+
+    fn undo(&mut self) {
+        let l = self.editor.lock().unwrap().undo();
+        if let Some(l) = l {
+            self.toast(format!("Скасовано: {l}"), false);
+        }
+    }
+
+    fn redo(&mut self) {
+        let l = self.editor.lock().unwrap().redo();
+        if let Some(l) = l {
+            self.toast(format!("Повторено: {l}"), false);
+        }
+    }
+
+    fn new_project(&mut self) {
+        *self.editor.lock().unwrap() = Editor::new(Project::new("Новий проєкт"));
+        self.project_path = None;
+        self.selected = None;
+        self.playhead = Time::ZERO;
+        self.stop_playback();
+    }
+
+    /// Додати файл на таймлайн: у момент `at` або в кінець доріжки.
+    fn add_asset(&mut self, asset: &str, track: Option<String>, at: Option<Time>) {
+        let (track, dur) = {
+            let p = &self.editor.lock().unwrap().project;
+            let Some(a) = p.asset(asset) else { return };
+            let kind = if a.has_video { TrackKind::Video } else { TrackKind::Audio };
+            (track.or_else(|| p.tracks.iter().find(|t| t.kind == kind).map(|t| t.id.clone())), a.duration)
+        };
+        let Some(track) = track else { return self.toast("Немає відповідної доріжки", true) };
+        let r = self.editor.lock().unwrap().apply(Command::AddClip { track: track.clone(), asset: asset.into(), source_in: Time::ZERO, source_out: dur, start: at }, EditOrigin::User);
+        match r {
+            Ok(ids) => {
+                self.timeline.flash(&ids);
+                self.selected = ids.first().cloned();
+            }
+            // Місце зайняте: кладемо в кінець доріжки.
+            Err(EditError::Overlap { .. }) if at.is_some() => self.add_asset(asset, Some(track), None),
             Err(e) => self.toast(e.to_string(), true),
         }
+    }
+
+    /// Текст у позиції плейхеда: на першу текстову доріжку, де є місце, або на нову.
+    fn add_text(&mut self, text: &str, style: TextStyle, secs: f64) {
+        let dur = Time::from_secs(secs);
+        let at = self.playhead;
+        let tracks: Vec<String> = self.editor.lock().unwrap().project.tracks.iter().filter(|t| t.kind == TrackKind::Text).map(|t| t.id.clone()).collect();
+        for t in tracks {
+            let r = self.editor.lock().unwrap().apply(Command::AddText { track: t, start: at, duration: dur, text: text.into(), style: Some(style.clone()) }, EditOrigin::User);
+            if let Ok(ids) = r {
+                return self.select_new(ids);
+            }
+        }
+        let r = self.editor.lock().unwrap().apply(Command::AddTrack { kind: TrackKind::Text, name: None }, EditOrigin::User);
+        if let Some(t) = r.ok().and_then(|ids| ids.first().cloned()) {
+            let r = self.editor.lock().unwrap().apply(Command::AddText { track: t, start: at, duration: dur, text: text.into(), style: Some(style) }, EditOrigin::User);
+            match r {
+                Ok(ids) => self.select_new(ids),
+                Err(e) => self.toast(e.to_string(), true),
+            }
+        }
+    }
+
+    fn select_new(&mut self, ids: Vec<String>) {
+        self.timeline.flash(&ids);
+        self.selected = ids.first().cloned();
+        self.right_tab = RightTab::Props;
     }
 
     // ------------------------------------------------------------------ файли
@@ -278,6 +397,7 @@ impl EditRoomApp {
                 self.playhead = Time::ZERO;
                 self.selected = None;
                 self.preview.invalidate();
+                self.stop_playback();
             }
             Err(e) => self.toast(format!("Не вдалося відкрити: {e}"), true),
         }
@@ -317,7 +437,8 @@ impl EditRoomApp {
             Ok(c) => c,
             Err(e) => return self.toast(e.to_string(), true),
         };
-        self.playing = None;
+        self.stop_playback();
+        self.right_tab = RightTab::Agent;
         let cfg = AgentConfig {
             model: self.prefs.model.clone(),
             effort: self.prefs.effort.clone(),
@@ -440,6 +561,17 @@ impl EditRoomApp {
             return;
         }
         use egui::{Key, Modifiers};
+        let (dup, home, end) = ctx.input_mut(|i| (i.consume_key(Modifiers::COMMAND, Key::D), i.consume_key(Modifiers::NONE, Key::Home), i.consume_key(Modifiers::NONE, Key::End)));
+        if dup {
+            self.duplicate_selected();
+        }
+        if home {
+            self.seek(Time::ZERO);
+        }
+        if end {
+            let d = self.editor.lock().unwrap().project.duration();
+            self.seek(d);
+        }
         let (space, split, del, undo, redo, save, left, right) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::NONE, Key::Space),
@@ -459,41 +591,86 @@ impl EditRoomApp {
             self.split_at_playhead();
         }
         if del {
-            if let Some(id) = self.selected.take() {
-                self.apply(Command::DeleteClips { clips: vec![id], ripple: true });
-            }
+            self.delete_selected();
         }
         if redo {
-            self.editor.lock().unwrap().redo();
+            self.redo();
         } else if undo {
-            self.editor.lock().unwrap().undo();
+            self.undo();
         }
         if save {
             self.save(false);
         }
-        let frame = {
-            let s = &self.editor.lock().unwrap().project.settings;
-            Time::from_secs(s.fps_den as f64 / s.fps_num as f64)
-        };
+        let frame = self.frame_len();
         if left {
-            self.playhead = (self.playhead - frame).max(Time::ZERO);
+            self.seek((self.playhead - frame).max(Time::ZERO));
         }
         if right {
-            self.playhead = self.playhead + frame;
+            self.seek(self.playhead + frame);
         }
     }
 
-    fn toggle_play(&mut self) {
-        self.playing = match self.playing {
-            Some(_) => None,
-            None => {
-                let end = self.editor.lock().unwrap().project.duration();
-                if self.playhead >= end {
-                    self.playhead = Time::ZERO;
+    fn frame_len(&self) -> Time {
+        let s = &self.editor.lock().unwrap().project.settings;
+        Time::from_secs(s.fps_den as f64 / s.fps_num as f64)
+    }
+
+    fn duplicate_selected(&mut self) {
+        if let Some(id) = self.selected.clone() {
+            let r = self.editor.lock().unwrap().apply(Command::DuplicateClip { clip: id }, EditOrigin::User);
+            match r {
+                Ok(ids) => {
+                    self.timeline.flash(&ids);
+                    self.selected = ids.first().cloned();
                 }
-                Some((Instant::now(), self.playhead))
+                Err(e) => self.toast(e.to_string(), true),
             }
-        };
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        if let Some(id) = self.selected.take() {
+            self.apply(Command::DeleteClips { clips: vec![id], ripple: true });
+        }
+    }
+
+    fn seek(&mut self, t: Time) {
+        self.playhead = t;
+        if self.playing.is_some() {
+            self.playing = Some((Instant::now(), t));
+            self.restart_audio();
+        }
+    }
+
+    fn restart_audio(&mut self) {
+        if self.playing.is_some() && self.prefs.preview_audio {
+            let (rev, p) = {
+                let ed = self.editor.lock().unwrap();
+                (ed.revision, ed.project.clone())
+            };
+            self.audio_rev = rev;
+            self.audio.play(&p, self.playhead);
+        } else {
+            self.audio.stop();
+        }
+    }
+
+    fn stop_playback(&mut self) {
+        self.playing = None;
+        self.audio.stop();
+    }
+
+    fn toggle_play(&mut self) {
+        if self.playing.is_some() {
+            self.stop_playback();
+        } else {
+            let end = self.editor.lock().unwrap().project.duration();
+            if self.playhead >= end {
+                self.playhead = Time::ZERO;
+            }
+            self.playing = Some((Instant::now(), self.playhead));
+            self.restart_audio();
+        }
     }
 
     fn split_at_playhead(&mut self) {
@@ -506,509 +683,10 @@ impl EditRoomApp {
                 .or_else(|| p.tracks.iter().flat_map(|t| t.clips.iter()).find(|c| c.start < at && c.end() > at).map(|c| c.id.clone()))
         };
         match target {
-            Some(clip) => self.apply(Command::SplitClip { clip, at: self.playhead }),
+            Some(clip) => {
+                self.apply(Command::SplitClip { clip, at: self.playhead });
+            }
             None => self.toast("Під плейхедом немає кліпа", true),
-        }
-    }
-
-    fn menu(&mut self, ui: &mut egui::Ui) {
-        let ctx = ui.ctx().clone();
-        egui::MenuBar::new().ui(ui, |ui| {
-            ui.menu_button("Файл", |ui| {
-                if ui.button("Новий проєкт").clicked() {
-                    *self.editor.lock().unwrap() = Editor::new(Project::new("Новий проєкт"));
-                    self.project_path = None;
-                    self.selected = None;
-                    self.playhead = Time::ZERO;
-                    ui.close();
-                }
-                if ui.button("Відкрити…").clicked() {
-                    self.open();
-                    ui.close();
-                }
-                if ui.button("Зберегти   Ctrl+S").clicked() {
-                    self.save(false);
-                    ui.close();
-                }
-                if ui.button("Зберегти як…").clicked() {
-                    self.save(true);
-                    ui.close();
-                }
-                ui.separator();
-                if ui.button("Імпорт медіа…").clicked() {
-                    self.pick_import(&ctx);
-                    ui.close();
-                }
-                if ui.button("Експорт відео…").clicked() {
-                    self.show_export = true;
-                    ui.close();
-                }
-            });
-            ui.menu_button("Правка", |ui| {
-                let (ul, rl) = {
-                    let ed = self.editor.lock().unwrap();
-                    (ed.undo_label().map(String::from), ed.redo_label().map(String::from))
-                };
-                if ui.add_enabled(ul.is_some(), egui::Button::new(format!("Скасувати {}", ul.unwrap_or_default()))).clicked() {
-                    self.editor.lock().unwrap().undo();
-                }
-                if ui.add_enabled(rl.is_some(), egui::Button::new(format!("Повторити {}", rl.unwrap_or_default()))).clicked() {
-                    self.editor.lock().unwrap().redo();
-                }
-                ui.separator();
-                if ui.button("Розрізати під плейхедом   S").clicked() {
-                    self.split_at_playhead();
-                    ui.close();
-                }
-                ui.menu_button("Формат кадру", |ui| {
-                    for (label, w, h) in [("16:9 (YouTube)", 1920, 1080), ("9:16 (Reels, TikTok, Shorts)", 1080, 1920), ("1:1", 1080, 1080), ("4:5", 1080, 1350)] {
-                        if ui.button(label).clicked() {
-                            let mut s = self.editor.lock().unwrap().project.settings.clone();
-                            s.width = w;
-                            s.height = h;
-                            self.apply(Command::SetSettings { settings: s });
-                            ui.close();
-                        }
-                    }
-                });
-            });
-            if ui.button("Налаштування").clicked() {
-                self.show_settings = true;
-            }
-            ui.separator();
-            let play_label = if self.playing.is_some() { "Пауза" } else { "Відтворити" };
-            if ui.button(play_label).on_hover_text("Пробіл").clicked() {
-                self.toggle_play();
-            }
-            let dur = self.editor.lock().unwrap().project.duration();
-            ui.monospace(format!("{} / {}", self.playhead, dur));
-            if let Some((msg, at, err)) = &self.toast {
-                if at.elapsed().as_secs_f32() < 5.0 {
-                    ui.separator();
-                    ui.label(RichText::new(msg).color(if *err { Color32::from_rgb(255, 120, 120) } else { Color32::from_rgb(140, 220, 160) }));
-                    ctx.request_repaint_after(std::time::Duration::from_millis(500));
-                }
-            }
-        });
-    }
-
-    fn media_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("Медіа");
-            if ui.button("+ Імпорт").clicked() {
-                let ctx = ui.ctx().clone();
-                self.pick_import(&ctx);
-            }
-        });
-        ui.label(RichText::new("або перетягни файли у вікно").small().weak());
-        ui.separator();
-        let media = self.editor.lock().unwrap().project.media.clone();
-        let mut add: Option<(String, bool)> = None;
-        egui::ScrollArea::vertical().id_salt("media").max_height(ui.available_height() * 0.45).show(ui, |ui| {
-            for m in &media {
-                ui.group(|ui| {
-                    ui.label(RichText::new(&m.name).strong());
-                    let kind = match (m.has_video, m.has_audio) {
-                        (true, true) => "відео + звук",
-                        (true, false) => "відео",
-                        (false, true) => "аудіо",
-                        _ => "?",
-                    };
-                    ui.label(format!("{} · {} · {}x{}", m.duration, kind, m.width, m.height));
-                    let a = &m.analysis;
-                    let status = if a.scenes.is_empty() && a.silences.is_empty() && a.transcript.is_empty() {
-                        "аналіз…".to_string()
-                    } else {
-                        let described = a.scenes.iter().filter(|s| s.description.is_some()).count();
-                        format!("сцен {} (описано {described}), пауз {}, мова: {} сегм.", a.scenes.len(), a.silences.len(), a.transcript.len())
-                    };
-                    ui.label(RichText::new(status).small().weak());
-                    if ui.small_button("На таймлайн").clicked() {
-                        add = Some((m.id.clone(), m.has_video));
-                    }
-                });
-            }
-            if media.is_empty() {
-                ui.label(RichText::new("Поки порожньо").weak());
-            }
-        });
-        if let Some((asset, video)) = add {
-            let (track, dur) = {
-                let p = &self.editor.lock().unwrap().project;
-                let kind = if video { TrackKind::Video } else { TrackKind::Audio };
-                (p.tracks.iter().find(|t| t.kind == kind).map(|t| t.id.clone()), p.asset(&asset).map(|a| a.duration))
-            };
-            if let (Some(track), Some(dur)) = (track, dur) {
-                self.apply(Command::AddClip { track, asset, source_in: Time::ZERO, source_out: dur, start: None });
-            }
-        }
-    }
-
-    fn inspector(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Інспектор");
-        ui.separator();
-        let Some(id) = self.selected.clone() else {
-            ui.label(RichText::new("Вибери кліп на таймлайні").weak());
-            return;
-        };
-        let Some(c) = self.editor.lock().unwrap().project.clip(&id).cloned() else {
-            self.selected = None;
-            return;
-        };
-        let by = match c.origin {
-            EditOrigin::User => "ти".to_string(),
-            EditOrigin::Agent { run } => format!("агент (запуск #{run})"),
-        };
-        ui.label(format!("{} · {}–{} ({})", c.id, c.start, c.end(), c.duration));
-        ui.label(RichText::new(format!("Остання зміна: {by}")).small().weak());
-        let mut cmds = vec![];
-        if let ClipKind::Media { source_in, .. } = &c.kind {
-            ui.label(format!("Джерело: {}–{}", source_in, *source_in + c.source_len()));
-            ui.horizontal(|ui| {
-                ui.label("Швидкість:");
-                for s in [0.5, 1.0, 1.5, 2.0, 3.0] {
-                    if ui.selectable_label((c.speed - s).abs() < 1e-6, format!("{s}x")).clicked() {
-                        cmds.push(Command::SetSpeed { clip: id.clone(), speed: s });
-                    }
-                }
-            });
-            let mut vol = c.volume;
-            let r = ui.add(egui::Slider::new(&mut vol, 0.0..=2.0).text("Гучність"));
-            if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                cmds.push(Command::SetVolume { clip: id.clone(), volume: vol });
-            }
-            let mut op = c.opacity;
-            let r = ui.add(egui::Slider::new(&mut op, 0.0..=1.0).text("Непрозорість"));
-            if r.drag_stopped() || (r.changed() && !r.dragged()) {
-                cmds.push(Command::SetOpacity { clip: id.clone(), opacity: op });
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Перехід:");
-                let cur = c.transition_in.map(|t| t.kind);
-                if ui.selectable_label(cur.is_none(), "немає").clicked() {
-                    cmds.push(Command::SetTransition { clip: id.clone(), transition: None });
-                }
-                for (k, l) in [(TransitionKind::FadeBlack, "з чорного"), (TransitionKind::Dissolve, "розчинення"), (TransitionKind::Zoom, "наближення")] {
-                    if ui.selectable_label(cur == Some(k), l).clicked() {
-                        cmds.push(Command::SetTransition { clip: id.clone(), transition: Some(Transition { kind: k, duration: Time::from_secs(0.5).min(c.duration) }) });
-                    }
-                }
-            });
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Ефекти:");
-                if ui.small_button("Яскравіше").clicked() {
-                    cmds.push(Command::AddEffect { clip: id.clone(), effect: Effect::Color { exposure: 0.3, contrast: 0.1, saturation: 0.1, temperature: 0.0 } });
-                }
-                if ui.small_button("Тепліше").clicked() {
-                    cmds.push(Command::AddEffect { clip: id.clone(), effect: Effect::Color { exposure: 0.0, contrast: 0.0, saturation: 0.0, temperature: 0.4 } });
-                }
-                if ui.small_button("Ч/Б").clicked() {
-                    cmds.push(Command::AddEffect { clip: id.clone(), effect: Effect::BlackAndWhite });
-                }
-                if ui.small_button("Віньєтка").clicked() {
-                    cmds.push(Command::AddEffect { clip: id.clone(), effect: Effect::Vignette { amount: 0.5 } });
-                }
-                if !c.effects.is_empty() && ui.small_button("Прибрати всі").clicked() {
-                    cmds.push(Command::ClearEffects { clip: id.clone() });
-                }
-            });
-        }
-        if let ClipKind::Text { text, .. } = &c.kind {
-            if self.insp_text.0 != id {
-                self.insp_text = (id.clone(), text.clone());
-            }
-            ui.add(egui::TextEdit::multiline(&mut self.insp_text.1).desired_rows(2));
-            if self.insp_text.1 != *text && ui.button("Застосувати текст").clicked() {
-                cmds.push(Command::EditText { clip: id.clone(), text: Some(self.insp_text.1.clone()), style: None });
-            }
-        }
-        ui.horizontal(|ui| {
-            let mut locked = c.locked;
-            if ui.checkbox(&mut locked, "Заблокувати від агента").changed() {
-                cmds.push(Command::SetClipLocked { clip: id.clone(), locked });
-            }
-        });
-        ui.horizontal(|ui| {
-            if ui.button("Розрізати").on_hover_text("S").clicked() {
-                cmds.push(Command::SplitClip { clip: id.clone(), at: self.playhead });
-            }
-            if ui.button("Видалити").on_hover_text("Delete").clicked() {
-                cmds.push(Command::DeleteClips { clips: vec![id.clone()], ripple: true });
-                self.selected = None;
-            }
-        });
-        for cmd in cmds {
-            self.apply(cmd);
-        }
-    }
-
-    fn agent_panel(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("Агент");
-            if self.agent.running {
-                ui.spinner();
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format!("${:.3}", self.agent.cost)).monospace());
-            });
-        });
-        if self.api_key.is_none() {
-            ui.label("Щоб агент працював, додай API-ключ Anthropic.");
-            if ui.button("Додати ключ…").clicked() {
-                self.show_settings = true;
-            }
-            ui.separator();
-        }
-
-        if !self.agent.running {
-            ui.add(egui::TextEdit::multiline(&mut self.agent.task).hint_text("Що змонтувати? Напр.: «Зроби 30-секундний ролик для Reels з найкращих моментів, прибери паузи, додай субтитри»").desired_rows(4).desired_width(f32::INFINITY));
-            ui.horizontal(|ui| {
-                ui.label("Режим:");
-                ui.selectable_value(&mut self.prefs.mode, 0, "сам").on_hover_text("Агент працює від початку до кінця без зупинок");
-                ui.selectable_value(&mut self.prefs.mode, 1, "з планом").on_hover_text("Спершу показує план і чекає твого OK");
-                ui.selectable_value(&mut self.prefs.mode, 2, "покроково").on_hover_text("Кожна зміна чекає підтвердження");
-            });
-            let can = self.api_key.is_some() && !self.agent.task.trim().is_empty() && self.agent.review.is_none();
-            if ui.add_enabled(can, egui::Button::new(RichText::new("Запустити агента").strong())).clicked() {
-                self.start_agent();
-            }
-        } else if let Some(h) = &self.agent.handle {
-            let ctl = h.control.clone();
-            ui.horizontal(|ui| {
-                if ui.button(if self.agent.paused { "Продовжити" } else { "Пауза" }).clicked() {
-                    self.agent.paused = !self.agent.paused;
-                    ctl.paused.store(self.agent.paused, Ordering::Relaxed);
-                }
-                if ui.button("Стоп").clicked() {
-                    ctl.stop.store(true, Ordering::Relaxed);
-                }
-            });
-            let mut d = ctl.step_delay_ms.load(Ordering::Relaxed);
-            if ui.add(egui::Slider::new(&mut d, 0..=2000).text("мс між кроками")).changed() {
-                ctl.step_delay_ms.store(d, Ordering::Relaxed);
-                self.prefs.step_delay_ms = d;
-            }
-            if self.agent.paused {
-                ui.label(RichText::new("Пауза: можеш правити таймлайн, агент побачить зміни.").small());
-            }
-        }
-        ui.checkbox(&mut self.prefs.follow_agent, "Стежити за змінами агента");
-
-        // Картки, що чекають рішення.
-        let mut reply = None;
-        match &self.agent.awaiting {
-            Some(Awaiting::Plan) => {
-                ui.group(|ui| {
-                    ui.label(RichText::new("Погодити план?").strong());
-                    ui.add(egui::TextEdit::singleline(&mut self.agent.feedback).hint_text("Що змінити (необов'язково)"));
-                    ui.horizontal(|ui| {
-                        if ui.button("Погоджую").clicked() {
-                            reply = Some(if self.agent.feedback.trim().is_empty() { UserReply::Approve } else { UserReply::Answer(self.agent.feedback.clone()) });
-                        }
-                        if ui.button("Переробити").clicked() {
-                            reply = Some(UserReply::Reject(Some(self.agent.feedback.clone()).filter(|s| !s.trim().is_empty())));
-                        }
-                    });
-                });
-            }
-            Some(Awaiting::Step(desc)) => {
-                ui.group(|ui| {
-                    ui.label(RichText::new("Наступний крок:").strong());
-                    ui.label(RichText::new(desc).monospace().small());
-                    ui.horizontal(|ui| {
-                        if ui.button("Прийняти").clicked() {
-                            reply = Some(UserReply::Approve);
-                        }
-                        if ui.button("Відхилити").clicked() {
-                            reply = Some(UserReply::Reject(None));
-                        }
-                    });
-                });
-            }
-            Some(Awaiting::Ask(q)) => {
-                ui.group(|ui| {
-                    ui.label(RichText::new(format!("Питання: {q}")).strong());
-                    ui.text_edit_singleline(&mut self.agent.feedback);
-                    if ui.button("Відповісти").clicked() {
-                        reply = Some(UserReply::Answer(self.agent.feedback.clone()));
-                    }
-                });
-            }
-            None => {}
-        }
-        if let Some(r) = reply {
-            self.reply(r);
-        }
-
-        if let Some(run) = self.agent.review {
-            ui.group(|ui| {
-                let steps = self.editor.lock().unwrap().run_steps(run);
-                ui.label(RichText::new(format!("Агент зробив {steps} змін. Залишити?")).strong());
-                ui.horizontal(|ui| {
-                    if ui.button("Прийняти все").clicked() {
-                        self.editor.lock().unwrap().accept_agent_run();
-                        self.agent.review = None;
-                    }
-                    if ui.button("Відкотити все").clicked() {
-                        self.editor.lock().unwrap().revert_agent_run();
-                        self.agent.review = None;
-                    }
-                });
-                ui.label(RichText::new("Після цього можна правити вручну; Ctrl+Z скасовує по кроку.").small().weak());
-            });
-        }
-
-        ui.separator();
-        egui::ScrollArea::vertical().id_salt("feed").stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-            for f in &self.agent.feed {
-                match f.kind {
-                    FeedKind::Status => {
-                        ui.label(RichText::new(&f.text).italics().weak());
-                    }
-                    FeedKind::Thinking => {
-                        egui::CollapsingHeader::new(RichText::new("Міркування").weak()).id_salt(f as *const _ as usize).show(ui, |ui| {
-                            ui.label(RichText::new(&f.text).small().weak());
-                        });
-                    }
-                    FeedKind::Text => {
-                        ui.label(&f.text);
-                    }
-                    FeedKind::Tool => {
-                        let (icon, col) = match f.ok {
-                            None => ("…", Color32::GRAY),
-                            Some(true) => ("+", Color32::from_rgb(140, 220, 160)),
-                            Some(false) => ("x", Color32::from_rgb(255, 130, 130)),
-                        };
-                        ui.label(RichText::new(format!("{icon} {}", f.text)).color(col));
-                    }
-                    FeedKind::Plan => {
-                        ui.group(|ui| {
-                            ui.label(RichText::new("План").strong());
-                            ui.label(&f.text);
-                        });
-                    }
-                    FeedKind::Error => {
-                        ui.label(RichText::new(&f.text).color(Color32::from_rgb(255, 130, 130)));
-                    }
-                    FeedKind::Done => {
-                        ui.group(|ui| {
-                            ui.label(RichText::new("Готово").strong().color(Color32::from_rgb(140, 220, 160)));
-                            ui.label(&f.text);
-                        });
-                    }
-                }
-            }
-        });
-    }
-
-    fn settings_window(&mut self, ctx: &egui::Context) {
-        let mut open = self.show_settings;
-        egui::Window::new("Налаштування").open(&mut open).default_size([460.0, 520.0]).show(ctx, |ui| {
-            ui.heading("API-ключ Anthropic");
-            ui.label(&self.key_status);
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.key_input).password(true).hint_text("sk-ant-…").desired_width(260.0));
-                if ui.button("Зберегти").clicked() && !self.key_input.trim().is_empty() {
-                    let key = self.key_input.trim().to_string();
-                    self.key_status = match secrets::save_key(&key) {
-                        Ok(()) => format!("Збережено в системному сховищі: {}", secrets::mask(&key)),
-                        Err(e) => format!("Системне сховище недоступне ({e}). Ключ діє до закриття програми."),
-                    };
-                    self.api_key = Some(key.clone());
-                    self.key_input.clear();
-                    let tx = self.jobs_tx.clone();
-                    let ctx = ctx.clone();
-                    self.rt.spawn(async move {
-                        let r = match ClaudeClient::new(key) {
-                            Ok(c) => c.verify_key().await.map_err(|e| e.to_string()),
-                            Err(e) => Err(e.to_string()),
-                        };
-                        let _ = tx.send(Job::KeyChecked(r));
-                        ctx.request_repaint();
-                    });
-                }
-                if self.api_key.is_some() && ui.button("Видалити").clicked() {
-                    secrets::delete_key();
-                    self.api_key = None;
-                    self.key_status = "Ключ видалено".into();
-                }
-            });
-            ui.label(RichText::new("Ключ зберігається лише в системному сховищі паролів і ніколи не пишеться у файл проєкту чи логи.").small().weak());
-            ui.separator();
-            ui.heading("Агент");
-            egui::ComboBox::from_label("Модель").selected_text(MODELS.iter().find(|m| m.0 == self.prefs.model).map(|m| m.1).unwrap_or(&self.prefs.model)).show_ui(ui, |ui| {
-                for (id, label) in MODELS {
-                    ui.selectable_value(&mut self.prefs.model, id.to_string(), *label);
-                }
-            });
-            egui::ComboBox::from_label("Глибина міркувань (effort)").selected_text(&self.prefs.effort).show_ui(ui, |ui| {
-                for e in EFFORTS {
-                    ui.selectable_value(&mut self.prefs.effort, e.to_string(), *e);
-                }
-            });
-            ui.add(egui::DragValue::new(&mut self.prefs.budget_usd).range(0.1..=50.0).speed(0.1).prefix("Ліміт на запуск: $"));
-            ui.checkbox(&mut self.prefs.describe_scenes, "Описувати сцени швидкою моделлю (Haiku 5.5) перед монтажем");
-            ui.separator();
-            ui.heading("Розпізнавання мови (whisper.cpp)");
-            ui.label(RichText::new("Потрібне для субтитрів і нарізки по фразах. Вкажи шлях до whisper-cli і моделі ggml.").small());
-            ui.horizontal(|ui| {
-                ui.label("whisper-cli:");
-                ui.text_edit_singleline(&mut self.prefs.whisper_bin);
-            });
-            ui.horizontal(|ui| {
-                ui.label("Модель:");
-                ui.text_edit_singleline(&mut self.prefs.whisper_model);
-            });
-            ui.horizontal(|ui| {
-                ui.label("Мова:");
-                ui.add(egui::TextEdit::singleline(&mut self.prefs.whisper_lang).desired_width(60.0));
-            });
-        });
-        self.show_settings = open;
-    }
-
-    fn export_window(&mut self, ctx: &egui::Context) {
-        let mut open = self.show_export;
-        egui::Window::new("Експорт").open(&mut open).collapsible(false).show(ctx, |ui| {
-            let s = self.editor.lock().unwrap().project.settings.clone();
-            ui.label(format!("Формат: {}x{}, {:.2} fps", s.width, s.height, s.fps()));
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.export_codec_h265, false, "H.264 (сумісний)");
-                ui.selectable_value(&mut self.export_codec_h265, true, "H.265 (менший файл)");
-            });
-            ui.add(egui::Slider::new(&mut self.export_crf, 14..=32).text("Якість (CRF, менше = краще)"));
-            match self.export_progress {
-                Some(p) => {
-                    ui.add(egui::ProgressBar::new(p).show_percentage());
-                }
-                None => {
-                    if ui.button("Експортувати MP4…").clicked() {
-                        self.start_export(ctx);
-                    }
-                }
-            }
-        });
-        self.show_export = open;
-    }
-
-    fn poll_jobs(&mut self) {
-        while let Ok(j) = self.jobs_rx.try_recv() {
-            match j {
-                Job::Info(s) => self.toast(s, false),
-                Job::Error(s) => self.toast(s, true),
-                Job::ExportProgress(p) => self.export_progress = Some(p),
-                Job::ExportDone(r) => {
-                    self.export_progress = None;
-                    match r {
-                        Ok(p) => self.toast(format!("Експортовано: {}", p.display()), false),
-                        Err(e) => self.toast(format!("Експорт не вдався: {e}"), true),
-                    }
-                }
-                Job::KeyChecked(r) => match r {
-                    Ok(()) => self.key_status = format!("{}: ключ працює", self.key_status),
-                    Err(e) => self.key_status = format!("Ключ не пройшов перевірку: {e}"),
-                },
-            }
         }
     }
 }
@@ -1027,17 +705,23 @@ impl eframe::App for EditRoomApp {
         }
 
         // Відтворення.
-        let duration = self.editor.lock().unwrap().project.duration();
+        let (duration, rev) = {
+            let ed = self.editor.lock().unwrap();
+            (ed.project.duration(), ed.revision)
+        };
         if let Some((t0, from)) = self.playing {
             self.playhead = from + Time::from_secs(t0.elapsed().as_secs_f64());
             if self.playhead >= duration {
                 self.playhead = duration;
-                self.playing = None;
+                self.stop_playback();
+            } else if rev != self.audio_rev {
+                // Проєкт змінився під час відтворення (напр., агент) — перезапускаємо звук.
+                self.restart_audio();
             }
             ctx.request_repaint();
         }
 
-        // Прев'ю: оновлюємо при зміні проєкту/плейхеда.
+        // Прев'ю, мініатюри, хвилі.
         {
             let ed = self.editor.lock().unwrap();
             let aspect = ed.project.settings.width as f32 / ed.project.settings.height as f32;
@@ -1050,84 +734,34 @@ impl eframe::App for EditRoomApp {
                 self.preview.invalidate();
             }
             self.preview.request(&ed.project, self.playhead, self.playing.is_some());
+            self.cache.update(&ctx, &ed.project);
         }
         self.preview.update_texture(&ctx);
 
-        egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
-        egui::Panel::left("left").resizable(true).default_size(280.0).show(ui, |ui| {
-            self.media_panel(ui);
-            ui.separator();
-            egui::ScrollArea::vertical().id_salt("insp").show(ui, |ui| self.inspector(ui));
-        });
-        egui::Panel::right("agent").resizable(true).default_size(380.0).show(ui, |ui| self.agent_panel(ui));
-        egui::Panel::bottom("timeline").resizable(true).default_size(260.0).show(ui, |ui| {
-            let ed = self.editor.lock().unwrap();
-            let project = ed.project.clone();
-            drop(ed);
-            let actions = self.timeline.ui(ui, &project, self.playhead, self.selected.as_deref(), &mut self.tl_width);
-            for a in actions {
-                match a {
-                    timeline::Action::Seek(t) => {
-                        self.playhead = t;
-                        if self.playing.is_some() {
-                            self.playing = Some((Instant::now(), t));
-                        }
-                    }
-                    timeline::Action::Select(s) => self.selected = s,
-                    timeline::Action::Move { clip, track, start } => self.apply(Command::MoveClip { clip, track, start }),
-                    timeline::Action::Trim { clip, start, end } => self.apply(Command::TrimClip { clip, start, end }),
-                    timeline::Action::ToggleMute(t) => {
-                        let mut ed = self.editor.lock().unwrap();
-                        if let Some(tr) = ed.project.track_mut(&t) {
-                            tr.muted = !tr.muted;
-                        }
-                        ed.revision += 1;
-                    }
-                    timeline::Action::ToggleHide(t) => {
-                        let mut ed = self.editor.lock().unwrap();
-                        if let Some(tr) = ed.project.track_mut(&t) {
-                            tr.hidden = !tr.hidden;
-                        }
-                        ed.revision += 1;
-                    }
-                }
-            }
-        });
-        egui::CentralPanel::default_margins().show(ui, |ui| {
-            let avail = ui.available_size();
-            if let Some(tex) = &self.preview.texture {
-                let size = tex.resolution_vec2();
-                let scale = (avail.x / size.x).min(avail.y / size.y);
-                let resp = ui.centered_and_justified(|ui| ui.add(egui::Image::new((tex.id(), size * scale)))).inner;
-                // Текстові кліпи поверх кадру (наближено до експорту).
-                let img = egui::Rect::from_center_size(resp.rect.center(), size * scale);
-                let ed = self.editor.lock().unwrap();
-                let ph = ed.project.settings.height as f32;
-                for tr in ed.project.tracks.iter().filter(|t| t.kind == TrackKind::Text && !t.hidden) {
-                    for c in tr.clips.iter().filter(|c| c.start <= self.playhead && c.end() > self.playhead) {
-                        if let ClipKind::Text { text, style } = &c.kind {
-                            let font = egui::FontId::proportional((style.size * img.height() / ph).max(6.0));
-                            let pos = egui::pos2(img.center().x, img.top() + img.height() * style.y);
-                            let col = Color32::from_rgba_unmultiplied(style.color[0], style.color[1], style.color[2], style.color[3]);
-                            let painter = ui.painter_at(img);
-                            let galley = painter.layout_no_wrap(text.clone(), font.clone(), col);
-                            let r = egui::Align2::CENTER_CENTER.anchor_size(pos, galley.size());
-                            if style.background {
-                                painter.rect_filled(r.expand(6.0), egui::CornerRadius::same(4), Color32::from_black_alpha(140));
-                            }
-                            if style.outline {
-                                for d in [egui::vec2(-1.5, 0.0), egui::vec2(1.5, 0.0), egui::vec2(0.0, -1.5), egui::vec2(0.0, 1.5)] {
-                                    painter.text(pos + d, egui::Align2::CENTER_CENTER, text, font.clone(), Color32::BLACK);
-                                }
-                            }
-                            painter.galley(r.min, galley, col);
-                        }
-                    }
-                }
-            } else {
-                ui.centered_and_justified(|ui| ui.label(RichText::new("Імпортуй відео, щоб почати").weak()));
-            }
-        });
+        egui::Panel::top("topbar")
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(12, 8)))
+            .show(ui, |ui| self.top_bar(ui));
+        egui::Panel::left("left")
+            .resizable(true)
+            .default_size(300.0)
+            .size_range(240.0..=480.0)
+            .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(10)))
+            .show(ui, |ui| self.left_panel(ui));
+        egui::Panel::right("right")
+            .resizable(true)
+            .default_size(370.0)
+            .size_range(300.0..=560.0)
+            .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::same(10)))
+            .show(ui, |ui| self.right_panel(ui));
+        egui::Panel::bottom("timeline")
+            .resizable(true)
+            .default_size(300.0)
+            .size_range(180.0..=640.0)
+            .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(0, 0)))
+            .show(ui, |ui| self.timeline_panel(ui));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::same(12)))
+            .show(ui, |ui| self.preview_panel(ui));
 
         self.settings_window(&ctx);
         self.export_window(&ctx);
@@ -1136,8 +770,4 @@ impl eframe::App for EditRoomApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, "prefs", &self.prefs);
     }
-}
-
-fn setup_style(ctx: &egui::Context) {
-    ctx.set_visuals(egui::Visuals::dark());
 }

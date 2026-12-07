@@ -74,5 +74,27 @@ fn probe_analyze_export() {
     let first = frames::grab_frame(&out, Time::from_secs(0.5), 32, 24).unwrap();
     let px = &first.rgba[(12 * 32 + 2) * 4..][..3];
     assert!(px[2] > 150 && px[0] < 80, "очікував синій, {px:?}");
+
+    // Перехід xfade, кадрування Fill і згасання звуку.
+    let c3 = e.apply(Command::AddClip { track: v, asset: m, source_in: Time::from_secs(0.5), source_out: Time::from_secs(2.5), start: None }, EditOrigin::User).unwrap()[0].clone();
+    e.apply(Command::SetTransition { clip: c3.clone(), transition: Some(Transition { kind: TransitionKind::SlideLeft, duration: Time::from_secs(0.5) }) }, EditOrigin::User).unwrap();
+    e.apply(Command::SetFades { clip: c3.clone(), fade_in: Time::from_secs(0.2), fade_out: Time::from_secs(0.5) }, EditOrigin::User).unwrap();
+    e.apply(Command::SetFraming { clip: c3, framing: Framing { mode: FitMode::Fill, zoom: 1.5, pan_x: 0.0, pan_y: 0.0 } }, EditOrigin::User).unwrap();
+    assert_eq!(e.project.duration(), Time::from_secs(5.0));
+    let out2 = dir.join("out2.mp4");
+    let plan = export::plan(&e.project, &out2, &export::ExportOptions { temp_dir: dir.clone(), ..Default::default() }).unwrap();
+    export::run(&plan, |_| {}).unwrap();
+    let res = probe::probe(&out2).unwrap();
+    assert!((res.duration.secs() - 5.0).abs() < 0.15, "{}", res.duration);
+    let last = frames::grab_frame(&out2, Time::from_secs(4.5), 32, 24).unwrap();
+    let px = &last.rgba[(12 * 32 + 16) * 4..][..3];
+    assert!(px[0] > 150 && px[2] < 80, "очікував червоний, {px:?}");
+
+    // Звук прев'ю: PCM від 1 с до кінця (4 с * 48000 * 4 байти).
+    let args = export::audio_preview_args(&e.project, Time::from_secs(1.0)).unwrap();
+    let pcm = std::process::Command::new(ffmpeg_bin()).args(&args).output().unwrap();
+    assert!(pcm.status.success(), "{}", String::from_utf8_lossy(&pcm.stderr));
+    let secs = pcm.stdout.len() as f64 / (48000.0 * 4.0);
+    assert!((secs - 4.0).abs() < 0.1, "{secs}");
     let _ = std::fs::remove_dir_all(&dir);
 }

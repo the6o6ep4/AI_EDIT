@@ -153,6 +153,41 @@ pub struct SetVolume {
     pub volume: f32,
 }
 
+#[derive(Deserialize, JsonSchema)]
+pub struct SetFades {
+    pub clip_id: String,
+    /// Плавна поява звуку на початку кліпа, секунди (0 — без).
+    pub fade_in_sec: f64,
+    /// Плавне згасання звуку в кінці кліпа, секунди (0 — без).
+    pub fade_out_sec: f64,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum FitArg {
+    /// Вписати весь кадр (з чорними полями, якщо пропорції інші).
+    Fit,
+    /// Заповнити кадр без полів (краї обрізаються). Для вертикального відео з горизонтального.
+    Fill,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetFraming {
+    pub clip_id: String,
+    pub mode: FitArg,
+    /// Масштаб 0.5..3.0, 1.0 — без змін.
+    pub zoom: Option<f32>,
+    /// Зсув кадру по горизонталі -1 (лівий край) .. 1 (правий), 0 — центр.
+    pub pan_x: Option<f32>,
+    /// Зсув по вертикалі -1 (верх) .. 1 (низ), 0 — центр.
+    pub pan_y: Option<f32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ClipArg {
+    pub clip_id: String,
+}
+
 #[derive(Deserialize, JsonSchema, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
 pub enum TransitionArg {
@@ -316,6 +351,9 @@ pub fn definitions() -> Vec<Value> {
         tool::<CutRange>("cut_range", "Вирізати відрізок таймлайну (з розрізанням кліпів на межах). Без track_id — на всіх доріжках одразу."),
         tool::<SetSpeed>("set_speed", "Змінити швидкість кліпа (0.1–10). Тривалість на таймлайні зміниться."),
         tool::<SetVolume>("set_volume", "Гучність кліпа (0–4, 1 = без змін)."),
+        tool::<SetFades>("set_audio_fades", "Плавна поява / згасання звуку кліпа (секунди)."),
+        tool::<SetFraming>("set_framing", "Кадрування кліпа: вписати чи заповнити кадр, масштаб, зсув. Для 9:16 з горизонтального відео — fill і зсув на об'єкт."),
+        tool::<ClipArg>("duplicate_clip", "Зробити копію кліпа одразу після нього (або в кінці доріжки)."),
         tool::<AddTransition>("add_transition", "Поставити перехід на початку кліпа (kind=none прибирає перехід)."),
         tool::<ApplyEffect>("apply_effect", "Додати ефект до кліпа або прибрати всі (clear_all)."),
         tool::<AddText>("add_text", "Додати текст/титр на текстову доріжку."),
@@ -522,6 +560,23 @@ async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, Too
         "set_volume" => {
             let a: SetVolume = parse(input)?;
             edit(ctx, Command::SetVolume { clip: a.clip_id, volume: a.volume })
+        }
+        "set_audio_fades" => {
+            let a: SetFades = parse(input)?;
+            edit(ctx, Command::SetFades { clip: a.clip_id, fade_in: t(a.fade_in_sec.max(0.0)), fade_out: t(a.fade_out_sec.max(0.0)) })
+        }
+        "set_framing" => {
+            let a: SetFraming = parse(input)?;
+            let mode = match a.mode {
+                FitArg::Fit => FitMode::Fit,
+                FitArg::Fill => FitMode::Fill,
+            };
+            let framing = Framing { mode, zoom: a.zoom.unwrap_or(1.0), pan_x: a.pan_x.unwrap_or(0.0), pan_y: a.pan_y.unwrap_or(0.0) };
+            edit(ctx, Command::SetFraming { clip: a.clip_id, framing })
+        }
+        "duplicate_clip" => {
+            let a: ClipArg = parse(input)?;
+            edit(ctx, Command::DuplicateClip { clip: a.clip_id })
         }
         "add_transition" => {
             let a: AddTransition = parse(input)?;

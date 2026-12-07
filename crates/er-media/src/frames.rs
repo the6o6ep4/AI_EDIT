@@ -31,10 +31,16 @@ fn fit_filter(w: u32, h: u32) -> String {
 
 /// Один кадр файлу в момент `at`, вписаний у `w`x`h` (з чорними полями).
 pub fn grab_frame(path: &Path, at: Time, w: u32, h: u32) -> Result<Frame> {
+    grab_frame_with(path, at, w, h, None)
+}
+
+/// Кадр з власним ланцюжком фільтрів `look`, який має дати рівно `w`x`h` (див. `filters::clip_look`).
+pub fn grab_frame_with(path: &Path, at: Time, w: u32, h: u32, look: Option<&str>) -> Result<Frame> {
+    let vf = look.map(|l| format!("{l},format=rgba")).unwrap_or_else(|| fit_filter(w, h));
     let out = command(ffmpeg_bin())
         .args(["-v", "error", "-ss", &format!("{:.3}", at.secs().max(0.0)), "-i"])
         .arg(path)
-        .args(["-frames:v", "1", "-vf", &fit_filter(w, h), "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .args(["-frames:v", "1", "-vf", &vf, "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
         .output()
         .context("не вдалося запустити ffmpeg")?;
     let need = (w * h * 4) as usize;
@@ -67,8 +73,8 @@ pub struct FrameStream {
 }
 
 impl FrameStream {
-    pub fn open(path: &Path, from: Time, w: u32, h: u32, fps: f64, speed: f64) -> Result<FrameStream> {
-        let vf = format!("setpts=PTS/{speed},fps={fps},{}", fit_filter(w, h));
+    pub fn open(path: &Path, from: Time, w: u32, h: u32, fps: f64, speed: f64, look: Option<&str>) -> Result<FrameStream> {
+        let vf = format!("setpts=PTS/{speed},fps={fps},{}", look.map(String::from).unwrap_or_else(|| fit_filter(w, h)));
         let child = command(ffmpeg_bin())
             .args(["-v", "error", "-ss", &format!("{:.3}", from.secs().max(0.0)), "-i"])
             .arg(path)
@@ -94,6 +100,30 @@ impl Drop for FrameStream {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// Мініатюри по всьому файлу: не більше `max` штук, рівномірно. Повертає (момент, кадр).
+pub fn thumbnails(path: &Path, duration: Time, w: u32, h: u32, max: usize) -> Result<Vec<(Time, Frame)>> {
+    let dur = duration.secs().max(0.1);
+    let step = (dur / max.max(1) as f64).max(0.5);
+    let out = command(ffmpeg_bin())
+        .args(["-v", "error", "-skip_frame", "nokey", "-i"])
+        .arg(path)
+        .args(["-an", "-vf", &format!("fps=1/{step:.4},{}", fit_filter(w, h)), "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+        .output()
+        .context("не вдалося запустити ffmpeg")?;
+    let size = (w * h * 4) as usize;
+    let mut res: Vec<(Time, Frame)> = out
+        .stdout
+        .chunks_exact(size)
+        .enumerate()
+        .map(|(i, c)| (Time::from_secs(i as f64 * step), Frame { width: w, height: h, rgba: c.to_vec() }))
+        .collect();
+    if res.is_empty() {
+        // Деякі файли (або зображення) не мають ключових кадрів у потрібних місцях.
+        res.push((Time::ZERO, grab_frame(path, Time::ZERO, w, h)?));
+    }
+    Ok(res)
 }
 
 /// Пікові значення гучності (0..1), `per_sec` значень на секунду. Для малювання хвилі.
