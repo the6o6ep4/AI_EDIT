@@ -2,7 +2,7 @@
 //! гарячі клавіші та інструменти агента викликають ті самі команди.
 
 use crate::audio::{AudioFx, MasterAudio};
-use crate::compose::{BlendMode, ChromaKey, Stabilize};
+use crate::compose::{BgRemove, BlendMode, ChromaKey, FrameInterp, Stabilize};
 use crate::grade::Grade;
 use crate::keys::{self, Ease, Key, Keyframes, Param, SpeedPoint, Transform};
 use crate::model::*;
@@ -97,6 +97,8 @@ pub enum Command {
         ease: Option<Ease>,
     },
     RemoveKey { clip: String, param: Param, at: Time },
+    /// Замінити всі ключі параметра (напр. рух за трекінгом). Порожній список — прибрати анімацію.
+    SetKeys { clip: String, param: Param, keys: Vec<Key> },
     /// Прибрати всі ключі параметра (або всі ключі кліпа, якщо `param = None`).
     ClearKeys {
         clip: String,
@@ -127,6 +129,10 @@ pub enum Command {
     SetStabilize { clip: String, stabilize: Option<Stabilize> },
     /// Режим накладання відеодоріжки.
     SetTrackBlend { track: String, mode: BlendMode },
+    /// Проміжні кадри при сповільненні.
+    SetFrameInterp { clip: String, mode: FrameInterp },
+    /// Вирізання нерухомого фону (`None` — вимкнути).
+    SetBgRemove { clip: String, bg: Option<BgRemove> },
     /// Кольорокорекція кліпа (повністю замінює попередню).
     SetGrade { clip: String, grade: Grade },
     /// Копія кліпа одразу після нього (або в кінці доріжки, якщо місця немає).
@@ -188,7 +194,10 @@ impl Command {
             SetChromaKey { clip, key } => format!("Хромакей {clip}: {}", if key.is_some() { "увімкнено" } else { "вимкнено" }),
             SetStabilize { clip, stabilize } => format!("Стабілізація {clip}: {}", if stabilize.is_some() { "увімкнено" } else { "вимкнено" }),
             SetTrackBlend { track, mode } => format!("Накладання {track}: {}", mode.label()),
+            SetFrameInterp { clip, mode } => format!("Проміжні кадри {clip}: {}", mode.label()),
+            SetBgRemove { clip, bg } => format!("Вирізання фону {clip}: {}", if bg.is_some() { "увімкнено" } else { "вимкнено" }),
             SetKey { clip, param, at, value, .. } => format!("Ключ «{}» = {value:.2} на {at} у {clip}", param.label()),
+            SetKeys { clip, param, keys } => format!("{} ключів «{}» у {clip}", keys.len(), param.label()),
             RemoveKey { clip, param, at } => format!("Прибрано ключ «{}» на {at} у {clip}", param.label()),
             ClearKeys { clip, param } => match param {
                 Some(p) => format!("Прибрано анімацію «{}» у {clip}", p.label()),
@@ -447,6 +456,8 @@ impl Command {
                     audio_fx: AudioFx::default(),
                     chroma: None,
                     stabilize: None,
+                    interp: FrameInterp::None,
+                    bg_remove: None,
                 };
                 let t = p.track_mut(track).unwrap();
                 t.clips.push(clip);
@@ -484,6 +495,8 @@ impl Command {
                     audio_fx: AudioFx::default(),
                     chroma: None,
                     stabilize: None,
+                    interp: FrameInterp::None,
+                    bg_remove: None,
                 };
                 let t = p.track_mut(track).unwrap();
                 t.clips.push(clip);
@@ -726,6 +739,24 @@ impl Command {
                 c.origin = origin;
                 vec![clip.clone()]
             }
+            SetFrameInterp { clip, mode } => {
+                let c = editable(p, clip)?;
+                if !matches!(c.kind, ClipKind::Media { .. }) {
+                    return Err(EditError::Invalid("проміжні кадри лише для відео".into()));
+                }
+                c.interp = *mode;
+                c.origin = origin;
+                vec![clip.clone()]
+            }
+            SetBgRemove { clip, bg } => {
+                let c = editable(p, clip)?;
+                if !matches!(c.kind, ClipKind::Media { .. }) {
+                    return Err(EditError::Invalid("вирізання фону лише для відео".into()));
+                }
+                c.bg_remove = bg.map(|b| b.clamped());
+                c.origin = origin;
+                vec![clip.clone()]
+            }
             SetTrackBlend { track, mode } => {
                 let t = p.track_mut(track).ok_or_else(|| nf(track))?;
                 if t.kind != TrackKind::Video {
@@ -771,6 +802,25 @@ impl Command {
                 let keys = c.keys.entry(*param).or_default();
                 let ease = ease.or_else(|| keys::eval_ease(keys, *at)).unwrap_or_default();
                 keys::upsert_key(keys, Key { at: *at, value: param.clamp_value(*value), ease });
+                c.origin = origin;
+                vec![clip.clone()]
+            }
+            SetKeys { clip, param, keys } => {
+                let c = editable(p, clip)?;
+                if keys.iter().any(|k| !k.value.is_finite()) {
+                    return Err(EditError::Invalid("некоректне значення".into()));
+                }
+                if *param == Param::Volume && matches!(c.kind, ClipKind::Text { .. }) {
+                    return Err(EditError::Invalid("у тексту немає звуку".into()));
+                }
+                let mut v: Vec<Key> = keys.iter().filter(|k| k.at >= Time::ZERO && k.at <= c.duration).map(|k| Key { value: param.clamp_value(k.value), ..*k }).collect();
+                v.sort_by_key(|k| k.at);
+                v.dedup_by_key(|k| k.at);
+                if v.is_empty() {
+                    c.keys.remove(param);
+                } else {
+                    c.keys.insert(*param, v);
+                }
                 c.origin = origin;
                 vec![clip.clone()]
             }

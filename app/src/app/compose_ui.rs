@@ -44,6 +44,22 @@ impl EditRoomApp {
             }
         }
         ui.add_space(6.0);
+        // ------------------------------------------------- вирізання фону
+        let mut on = c.bg_remove.is_some();
+        if ui.checkbox(&mut on, RichText::new("Вирізати фон").strong()).on_hover_text("Для камери на штативі: усе, що не рухається відносно першого кадру, стає прозорим").changed() {
+            cmds.push(Command::SetBgRemove { clip: id.clone(), bg: on.then(BgRemove::default) });
+        }
+        if let Some(b) = c.bg_remove {
+            let mut b2 = b;
+            let mut ch = slider_row(ui, "Схожість", &mut b2.similarity, 0.01..=0.5, "").on_hover_text("Наскільки піксель може відрізнятися від фону").changed();
+            ch |= slider_row(ui, "М'якість", &mut b2.blend, 0.0..=0.5, "").changed();
+            ch |= slider_row(ui, "Поріг сцени", &mut b2.threshold, 0.01..=0.5, "").on_hover_text("Якщо кадр змінився сильніше — фон береться заново").changed();
+            if ch {
+                live.push((Command::SetBgRemove { clip: id.clone(), bg: Some(b2) }, format!("bgr:{id}")));
+            }
+            ui.label(RichText::new("Працює, коли камера нерухома і на початку кліпа в кадрі лише фон.").small().color(theme::TEXT_FAINT));
+        }
+        ui.add_space(6.0);
         // ------------------------------------------------------- стабілізація
         let mut on = c.stabilize.is_some();
         if ui.checkbox(&mut on, RichText::new("Стабілізація").strong()).on_hover_text("Згладити тремтіння камери (з легким збільшенням кадру)").changed() {
@@ -120,6 +136,38 @@ impl EditRoomApp {
                 .map_err(|e| format!("{e:#}"));
             let _ = tx.send(Job::StabDone(clip, r));
         });
+    }
+
+    /// Трекінг: стежимо за об'єктом під кліпом від плейхеда до кінця кліпа.
+    pub(super) fn start_follow(&mut self, clip: &str, pt: (f32, f32)) {
+        let p = self.editor.lock().unwrap().project.clone();
+        let (tx, ctx, clip, at) = (self.jobs_tx.clone(), self.egui_ctx.clone(), clip.to_string(), self.playhead);
+        self.follow_running.insert(clip.clone());
+        std::thread::spawn(move || {
+            let r = er_media::track::follow(&p, &clip, at, pt, 0.08).map(|f| (f.x, f.y, f.confidence)).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Job::FollowDone(clip, r));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn follow_done(&mut self, clip: String, r: Result<(Vec<Key>, Vec<Key>, f32), String>) {
+        self.follow_running.remove(&clip);
+        match r {
+            Ok((x, y, conf)) => {
+                let merge = format!("follow-{clip}-{}", self.editor.lock().unwrap().revision);
+                let mut ed = self.editor.lock().unwrap();
+                let a = ed.apply_merged(Command::SetKeys { clip: clip.clone(), param: Param::X, keys: x }, EditOrigin::User, Some(&merge));
+                let b = ed.apply_merged(Command::SetKeys { clip: clip.clone(), param: Param::Y, keys: y }, EditOrigin::User, Some(&merge));
+                drop(ed);
+                match (a, b) {
+                    (Ok(_), Ok(_)) if conf >= 0.7 => self.toast("Кліп рухається за об'єктом", false),
+                    (Ok(_), Ok(_)) => self.toast(format!("Об'єкт часто губився ({:.0}% кадрів знайдено) — перевір рух", conf * 100.0), true),
+                    (Err(e), _) | (_, Err(e)) => self.toast(e.to_string(), true),
+                }
+                self.preview.invalidate();
+            }
+            Err(e) => self.toast(format!("Трекінг не вдався: {e}"), true),
+        }
     }
 
     pub(super) fn stab_done(&mut self, clip: String, r: Result<StabAnalysis, String>) {

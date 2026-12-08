@@ -13,7 +13,7 @@ pub mod textedit;
 pub mod time;
 
 pub use audio::{AudioFx, Compressor, Eq, MasterAudio};
-pub use compose::{BlendMode, ChromaKey, StabAnalysis, Stabilize, TextAlign, TextAnim};
+pub use compose::{BgRemove, BlendMode, ChromaKey, FrameInterp, StabAnalysis, Stabilize, TextAlign, TextAnim};
 pub use command::{Command, EditError};
 pub use editor::{Editor, LogEntry};
 pub use grade::{Curves, Grade, Qualifier, Secondary, Wheel, Window, WindowShape, GRADE_PRESETS};

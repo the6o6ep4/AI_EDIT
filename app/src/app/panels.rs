@@ -558,14 +558,11 @@ impl EditRoomApp {
     // ------------------------------------------------------------------ права панель
 
     pub(super) fn right_panel(&mut self, ui: &mut egui::Ui) {
-        let props = match &self.selected {
-            Some(id) => format!("Властивості · {id}"),
-            None => "Властивості".to_string(),
-        };
-        tabs(ui, &mut self.right_tab, &[(RightTab::Agent, icon::SPARKLE, "Агент"), (RightTab::Props, icon::SLIDERS, &props)]);
+        tabs(ui, &mut self.right_tab, &[(RightTab::Agent, icon::SPARKLE, "Агент"), (RightTab::Props, icon::SLIDERS, "Властивості"), (RightTab::Transcript, icon::CHAT_TEXT, "Текст мови")]);
         ui.add_space(6.0);
         match self.right_tab {
             RightTab::Agent => self.agent_panel(ui),
+            RightTab::Transcript => self.transcript_tab(ui),
             RightTab::Props => {
                 egui::ScrollArea::vertical().id_salt("insp").auto_shrink([false, false]).show(ui, |ui| self.inspector(ui));
             }
@@ -663,6 +660,18 @@ impl EditRoomApp {
                     if let Some(points) = speed_curve_editor(ui, &c) {
                         live.push((Command::SetSpeedCurve { clip: id.clone(), points }, format!("curve:{id}")));
                     }
+                    ui.horizontal(|ui| {
+                        ui.add_sized([86.0, 20.0], egui::Label::new(RichText::new("Сповільнення").color(theme::TEXT_DIM)));
+                        egui::ComboBox::from_id_salt("interp").selected_text(c.interp.label()).show_ui(ui, |ui| {
+                            for m in FrameInterp::ALL {
+                                if ui.selectable_label(c.interp == m, m.label()).clicked() {
+                                    cmds.push(Command::SetFrameInterp { clip: id.clone(), mode: m });
+                                }
+                            }
+                        });
+                    })
+                    .response
+                    .on_hover_text("Як домальовувати кадри, коли кліп сповільнено. Оптичний потік найплавніший, але рендериться довше.");
                 });
                 ui.add_space(6.0);
                 section(ui, "ЗВУК", |ui| {
@@ -954,6 +963,17 @@ impl EditRoomApp {
         {
             cmds.push(Command::SetTransform { clip: c.id.clone(), transform: Transform::default() });
         }
+        ui.horizontal(|ui| {
+            let picking = self.color_pick.as_ref() == Some(&(c.id.clone(), PickTarget::Track));
+            if self.follow_running.contains(&c.id) {
+                ui.spinner();
+                ui.label(RichText::new("Стежу за об'єктом…").color(theme::TEXT_DIM));
+            } else if theme::toggle_icon(ui, picking, icon::CROSSHAIR_SIMPLE, "").clicked() {
+                self.color_pick = if picking { None } else { Some((c.id.clone(), PickTarget::Track)) };
+            }
+            ui.label(RichText::new(if picking { "Клікни по об'єкту в прев'ю" } else { "Прив'язати до об'єкта" }).color(if picking { theme::ACCENT } else { theme::TEXT_DIM }))
+                .on_hover_text("Трекінг: від плейхеда до кінця кліпа він рухатиметься разом з об'єктом під ним (ключі X/Y)");
+        });
         hint(ui, "Ромбик — ключовий кадр під плейхедом. Коли ключі є, повзунок змінює значення в поточному моменті.");
     }
 
@@ -1224,6 +1244,10 @@ impl EditRoomApp {
                                 q.color = rgb;
                                 self.apply(Command::SetGrade { clip: clip.clone(), grade: g });
                             }
+                        }
+                        (PickTarget::Track, Some(_)) => {
+                            let pt = ((pos.x - img.left()) / img.width(), (pos.y - img.top()) / img.height());
+                            self.start_follow(&clip, pt);
                         }
                         (PickTarget::Chroma, Some(c)) => {
                             let key = ChromaKey { color: rgb, ..c.chroma.unwrap_or_default() };

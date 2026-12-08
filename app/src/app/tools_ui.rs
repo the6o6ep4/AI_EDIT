@@ -15,6 +15,10 @@ pub(super) struct Report {
 
 impl EditRoomApp {
     /// Файл і доріжка для інструментів: з вибраного кліпа або перший відеокліп.
+    pub(super) fn tool_target_pub(&self) -> Option<(String, String)> {
+        self.tool_target()
+    }
+
     fn tool_target(&self) -> Option<(String, String)> {
         let p = &self.editor.lock().unwrap().project;
         let from = |c: &Clip, ti: usize| match &c.kind {
@@ -26,7 +30,8 @@ impl EditRoomApp {
                 return Some(r);
             }
         }
-        p.tracks.iter().enumerate().filter(|(_, t)| t.kind == TrackKind::Video).find_map(|(ti, t)| t.clips.iter().find_map(|c| from(c, ti)))
+        // Без виділення — основна (нижня) відеодоріжка: верхні зазвичай накладки.
+        p.tracks.iter().enumerate().rev().filter(|(_, t)| t.kind == TrackKind::Video).find_map(|(ti, t)| t.clips.iter().find_map(|c| from(c, ti)))
     }
 
     pub(super) fn tools_menu(&mut self, ui: &mut egui::Ui) {

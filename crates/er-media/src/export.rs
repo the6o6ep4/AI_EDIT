@@ -209,7 +209,17 @@ fn video_graph(p: &Project, s: &Spec, total: Time, inputs: &mut Inputs, g: &mut 
             } else {
                 format!("'({})/TB'", filters::speed_curve_pts(c, "(T-STARTT)"))
             };
-            let mut chain = format!("[{i}:v]{stab}trim=start={}:end={},setpts={pts},{}", secs(off), secs(off + len), filters::clip_look(c, w, h, &fps, &format!("q{tn}_{}_", segs.len())));
+            let interp = filters::frame_interp(c, w, h, &fps);
+            // Для інтерполяції потрібен ще один кадр після кінця кліпа, інакше останній відрізок
+            // не домальовується (зайве потім відрізає trim=duration).
+            let tail = if interp.is_empty() { Time::ZERO } else { Time::from_secs(0.25) };
+            let mut chain = format!(
+                "[{i}:v]{stab}trim=start={}:end={},setpts={pts},{}{}",
+                secs(off),
+                secs(off + len + tail),
+                interp,
+                filters::clip_look(c, w, h, &fps, &format!("q{tn}_{}_", segs.len()))
+            );
             chain += ",format=yuva420p";
             if c.has_transform() {
                 let l = format!("tf{tn}_{}", segs.len());

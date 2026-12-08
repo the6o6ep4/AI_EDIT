@@ -3,6 +3,7 @@
 mod color_ui;
 mod compose_ui;
 mod tools_ui;
+mod transcript_ui;
 mod mixer;
 mod panels;
 mod windows;
@@ -98,6 +99,10 @@ enum Job {
     StabDone(String, Result<StabAnalysis, String>),
     /// Інструмент з меню «Інструменти» завершився.
     ToolDone { name: String, input: serde_json::Value, ok: bool, summary: String, text: String },
+    /// Розпізнавання мови для файлу завершено (успішно чи ні).
+    Transcribed(String),
+    /// Трекінг об'єкта для кліпа завершено.
+    FollowDone(String, Result<(Vec<Key>, Vec<Key>, f32), String>),
 }
 
 /// Що бере піпетка з прев'ю.
@@ -105,6 +110,8 @@ enum Job {
 enum PickTarget {
     Qualifier,
     Chroma,
+    /// Точка об'єкта, за яким має рухатись кліп.
+    Track,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -143,6 +150,7 @@ enum LeftTab {
 enum RightTab {
     Agent,
     Props,
+    Transcript,
 }
 
 #[derive(Default)]
@@ -208,6 +216,14 @@ pub struct EditRoomApp {
     /// Інструмент, що зараз працює (текст для індикатора).
     tool_busy: Option<String>,
     report: Option<tools_ui::Report>,
+    /// Виділення у транскрипті: (файл, перше слово, останнє слово).
+    tr_sel: Option<(String, usize, usize)>,
+    /// Файли, для яких зараз іде розпізнавання мови.
+    transcribing: std::collections::HashSet<String>,
+    /// Кліпи, для яких зараз іде трекінг.
+    follow_running: std::collections::HashSet<String>,
+    /// Delete натиснуто у вкладці транскрипту.
+    tr_del_req: bool,
     meter_disp: [f32; 2],
 }
 
@@ -262,6 +278,10 @@ impl EditRoomApp {
             egui_ctx: cc.egui_ctx.clone(),
             tool_busy: None,
             report: None,
+            tr_sel: None,
+            transcribing: Default::default(),
+            follow_running: Default::default(),
+            tr_del_req: false,
             meter_disp: [0.0; 2],
             rename_track: None,
         }
@@ -694,7 +714,12 @@ impl EditRoomApp {
             self.split_at_playhead();
         }
         if del {
-            self.delete_selected();
+            // У вкладці транскрипту Delete вирізає виділені слова, а не кліп.
+            if self.right_tab == RightTab::Transcript && self.tr_sel.is_some() {
+                self.tr_del_req = true;
+            } else {
+                self.delete_selected();
+            }
         }
         if redo {
             self.redo();

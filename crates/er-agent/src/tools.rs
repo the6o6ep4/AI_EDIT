@@ -459,6 +459,46 @@ pub struct CheckArg {
 
 #[derive(Deserialize, JsonSchema, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
+pub enum InterpArg {
+    None,
+    /// Змішування сусідніх кадрів.
+    Blend,
+    /// Оптичний потік: найплавніше, рендер довший.
+    OpticalFlow,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct InterpToolArg {
+    pub clip_id: String,
+    pub mode: InterpArg,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct BgRemoveArg {
+    pub clip_id: String,
+    /// false — вимкнути.
+    pub enabled: Option<bool>,
+    /// 0.01–0.5: наскільки піксель може відрізнятися від фону (типово 0.1).
+    pub similarity: Option<f32>,
+    /// 0–0.5: м'якість краю (типово 0.05).
+    pub softness: Option<f32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct TrackObjectArg {
+    /// Кліп (текст, стікер, накладка), який має рухатися за об'єктом.
+    pub clip_id: String,
+    /// Момент таймлайну, у який об'єкт видно в точці (x, y).
+    pub at_sec: f64,
+    /// Позиція об'єкта в кадрі, частки 0–1 (0,0 — лівий верхній кут). Візьми з render_preview_frames.
+    pub x: f32,
+    pub y: f32,
+    /// Розмір об'єкта, частка ширини кадру (типово 0.08).
+    pub size: Option<f32>,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
 pub enum InterchangeArg {
     /// Final Cut Pro, DaVinci Resolve.
     Fcpxml,
@@ -752,6 +792,9 @@ pub fn definitions() -> Vec<Value> {
         tool::<RemoveSourceRanges>("remove_source_ranges", "Монтаж за текстом: вирізати відрізки ДЖЕРЕЛА (з транскрипту) з усіх кліпів цього файлу, зі зсувом, синхронно на всіх доріжках."),
         tool::<ReframeArg>("reframe", "Перевести проєкт в інші пропорції (напр. 9:16 для Reels/TikTok) і в кожному відеокліпі тримати головний об'єкт у кадрі."),
         tool::<CheckArg>("check_timeline", "Самоперевірка монтажу: дірки, накладання, дуже короткі кліпи, текст поза відео, відсутні файли; з render=true — чорні кадри, тиша, застиглий кадр і гучність готового рендера."),
+        tool::<InterpToolArg>("set_frame_interpolation", "Плавне сповільнення: домальовувати проміжні кадри (optical_flow — оптичний потік, blend — змішування) для сповільнених кліпів."),
+        tool::<BgRemoveArg>("remove_background", "Вирізати фон без зеленого екрана, якщо камера нерухома (штатив): прозорим стає все, що не відрізняється від першого кадру кліпа. Під кліпом має бути інша доріжка."),
+        tool::<TrackObjectArg>("track_object", "Трекінг: кліп (текст, стікер, накладка) рухається за об'єктом відео від at_sec до кінця кліпа. Замінює ключі X/Y кліпа."),
         tool::<ExportInterchangeArg>("export_timeline", "Зберегти монтаж для іншої програми: FCPXML (Final Cut, Resolve), XML (Premiere, Resolve) або EDL. Ефекти й колір не переносяться — інструмент скаже, що саме."),
         tool::<ChromaArg>("chroma_key", "Хромакей: прибрати зелений/синій фон кліпа, щоб під ним було видно нижню доріжку."),
         tool::<BlendModeArg>("set_blend_mode", "Режим накладання відеодоріжки на нижні шари (множення, екран, перекриття тощо)."),
@@ -1303,6 +1346,45 @@ async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, Too
             }
             Ok(ToolResult::text("Перевірив монтаж", v.to_string()))
         }
+        "set_frame_interpolation" => {
+            let a: InterpToolArg = parse(input)?;
+            let mode = match a.mode {
+                InterpArg::None => FrameInterp::None,
+                InterpArg::Blend => FrameInterp::Blend,
+                InterpArg::OpticalFlow => FrameInterp::Flow,
+            };
+            edit(ctx, Command::SetFrameInterp { clip: a.clip_id, mode })
+        }
+        "remove_background" => {
+            let a: BgRemoveArg = parse(input)?;
+            if a.enabled == Some(false) {
+                return edit(ctx, Command::SetBgRemove { clip: a.clip_id, bg: None });
+            }
+            let cur = ctx.editor.lock().unwrap().project.clip(&a.clip_id).map(|c| c.bg_remove).ok_or_else(|| ToolResult::error(format!("немає кліпа {}", a.clip_id)))?;
+            let mut b = cur.unwrap_or_default();
+            if let Some(v) = a.similarity {
+                b.similarity = v;
+            }
+            if let Some(v) = a.softness {
+                b.blend = v;
+            }
+            edit(ctx, Command::SetBgRemove { clip: a.clip_id, bg: Some(b) })
+        }
+        "track_object" => {
+            let a: TrackObjectArg = parse(input)?;
+            let p = ctx.editor.lock().unwrap().project.clone();
+            p.clip(&a.clip_id).ok_or_else(|| ToolResult::error(format!("немає кліпа {}", a.clip_id)))?;
+            let clip = a.clip_id.clone();
+            let (x, y, size) = (a.x.clamp(0.0, 1.0), a.y.clamp(0.0, 1.0), a.size.unwrap_or(0.08).clamp(0.02, 0.5));
+            let f = tokio::task::spawn_blocking(move || er_media::track::follow(&p, &clip, t(a.at_sec), (x, y), size))
+                .await
+                .map_err(|e| ToolResult::error(e.to_string()))?
+                .map_err(|e| ToolResult::error(format!("трекінг не вдався: {e:#}")))?;
+            let (conf, n) = (f.confidence, f.points);
+            let mut r = edit_many(ctx, vec![Command::SetKeys { clip: a.clip_id.clone(), param: Param::X, keys: f.x }, Command::SetKeys { clip: a.clip_id.clone(), param: Param::Y, keys: f.y }], format!("Трекінг {}", a.clip_id))?;
+            r.content = vec![json!({"type":"text","text": format!("Готово: {n} ключів руху, об'єкт упевнено знайдено в {:.0}% кадрів.{}", conf * 100.0, if conf < 0.7 { " Об'єкт часто губився — перевір render_preview_frames; можна вказати точку точніше або більший size." } else { "" })})];
+            Ok(r)
+        }
         "export_timeline" => {
             let a: ExportInterchangeArg = parse(input)?;
             use er_core::interchange::Interchange;
@@ -1749,6 +1831,12 @@ pub fn timeline_json(p: &Project, s: Time, e: Time) -> Value {
                     }
                     if let Some(k) = c.chroma {
                         v["chroma_key"] = json!({"color": format!("#{:02x}{:02x}{:02x}", k.color[0], k.color[1], k.color[2]), "similarity": k.similarity, "softness": k.blend});
+                    }
+                    if !c.interp.is_none() {
+                        v["frame_interpolation"] = json!(c.interp);
+                    }
+                    if c.bg_remove.is_some() {
+                        v["background_removed"] = json!(true);
                     }
                     if let Some(st) = &c.stabilize {
                         v["stabilize"] = json!({"strength": st.strength, "accurate": st.analysis.is_some()});

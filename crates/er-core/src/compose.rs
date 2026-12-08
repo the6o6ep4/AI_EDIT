@@ -147,3 +147,55 @@ pub enum TextAlign {
     Center,
     Right,
 }
+
+/// Як заповнювати проміжні кадри при сповільненні.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameInterp {
+    /// Повтор кадрів.
+    #[default]
+    None,
+    /// Змішування сусідніх кадрів.
+    Blend,
+    /// Оптичний потік: домальовування проміжних кадрів за рухом (повільно, але плавно).
+    Flow,
+}
+
+impl FrameInterp {
+    pub const ALL: [FrameInterp; 3] = [FrameInterp::None, FrameInterp::Blend, FrameInterp::Flow];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FrameInterp::None => "Повтор кадрів",
+            FrameInterp::Blend => "Змішування кадрів",
+            FrameInterp::Flow => "Оптичний потік",
+        }
+    }
+
+    pub fn is_none(&self) -> bool {
+        *self == FrameInterp::None
+    }
+}
+
+/// Вирізання нерухомого фону (камера на штативі): усе, що збігається з першим кадром, стає прозорим.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct BgRemove {
+    /// 0.01..0.5: поріг зміни кадру, за якого фон оновлюється заново (зміна сцени).
+    pub threshold: f32,
+    /// 0.01..0.5: наскільки піксель може відрізнятись від фону, щоб вважатись фоном.
+    pub similarity: f32,
+    /// 0..0.5: м'якість краю.
+    pub blend: f32,
+}
+
+impl Default for BgRemove {
+    fn default() -> Self {
+        BgRemove { threshold: 0.08, similarity: 0.1, blend: 0.05 }
+    }
+}
+
+impl BgRemove {
+    pub fn clamped(&self) -> BgRemove {
+        BgRemove { threshold: self.threshold.clamp(0.01, 0.5), similarity: self.similarity.clamp(0.01, 0.5), blend: self.blend.clamp(0.0, 0.5) }
+    }
+}

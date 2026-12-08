@@ -400,3 +400,88 @@ fn inspect_and_render_check() {
     assert!(rc.loudness.is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn optical_flow_and_background_removal() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("er-ai-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Сірий нерухомий фон, білий квадрат їде праворуч (10 кадр/с — помітно ривками).
+    let mov = dir.join("mov.mp4");
+    assert!(std::process::Command::new(ffmpeg_bin())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=320x240:d=3:r=10", "-f", "lavfi", "-i", "color=c=white:s=40x40:d=3:r=10",
+            "-filter_complex", "[0][1]overlay=x='20+t*60':y=100", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "1"])
+        .arg(&mov)
+        .status()
+        .unwrap()
+        .success());
+    let src = make_sample(&dir); // червоне тло
+    let u = EditOrigin::User;
+    let t = Time::from_secs;
+    let mut e = Editor::new(Project::new("ai"));
+    e.project.settings = Settings { width: 320, height: 240, fps_num: 30, fps_den: 1 };
+    let ms = e.apply(Command::ImportMedia { asset: probe::probe(&src).unwrap() }, u).unwrap()[0].clone();
+    let mm = e.apply(Command::ImportMedia { asset: probe::probe(&mov).unwrap() }, u).unwrap()[0].clone();
+    let v1 = e.project.tracks[0].id.clone();
+    let v2 = e.apply(Command::AddTrack { kind: TrackKind::Video, name: None, index: None }, u).unwrap()[0].clone();
+    e.apply(Command::AddClip { track: v1, asset: ms, source_in: t(0.0), source_out: t(2.5), start: Some(t(0.0)) }, u).unwrap();
+    let top = e.apply(Command::AddClip { track: v2, asset: mm, source_in: t(0.5), source_out: t(1.5), start: Some(t(0.0)) }, u).unwrap()[0].clone();
+    e.apply(Command::SetSpeed { clip: top.clone(), speed: 0.5 }, u).unwrap();
+    let (w, h) = (160usize, 120usize);
+    // Скільки різних кадрів за 1 с (30 кадрів прев'ю): без інтерполяції ~5 (10 fps × 0.5), з потоком — майже всі.
+    let distinct = |frames: &[Vec<u8>]| frames.windows(2).filter(|p| p[0].iter().zip(&p[1]).map(|(a, b)| (*a as i32 - *b as i32).abs()).sum::<i32>() > 300).count();
+    let plain = distinct(&render(&e.project, 0.2, 1.0, w, h));
+    e.apply(Command::SetFrameInterp { clip: top.clone(), mode: FrameInterp::Flow }, u).unwrap();
+    let flow = distinct(&render(&e.project, 0.2, 1.0, w, h));
+    assert!(plain <= 7 && flow >= 20, "без інтерполяції {plain}, з потоком {flow}");
+    e.apply(Command::SetFrameInterp { clip: top.clone(), mode: FrameInterp::Blend }, u).unwrap();
+    let blend = distinct(&render(&e.project, 0.2, 1.0, w, h));
+    assert!(blend >= 15, "змішування {blend}");
+
+    // Вирізання фону: сірий фон стає прозорим (видно червоне тло), квадрат лишається.
+    e.apply(Command::SetFrameInterp { clip: top.clone(), mode: FrameInterp::None }, u).unwrap();
+    e.apply(Command::SetBgRemove { clip: top.clone(), bg: Some(BgRemove::default()) }, u).unwrap();
+    let f = &render(&e.project, 1.0, 0.05, w, h)[0];
+    let px = |x: usize, y: usize| f[(y * w + x) * 4..][..3].to_vec();
+    assert!(px(150, 10)[0] > 180 && px(150, 10)[1] < 80, "фон прозорий: {:?}", px(150, 10));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn follow_object_with_text() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("er-trk-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Білий квадрат 40x40 їде праворуч 60 пікс/с по текстурованому тлі 320x240.
+    let mov = dir.join("mov.mp4");
+    assert!(std::process::Command::new(ffmpeg_bin())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=320x240:d=3:r=25,hue=s=0.3,lutyuv=y=val*0.5", "-f", "lavfi", "-i", "color=c=white:s=40x40:d=3:r=25",
+            "-filter_complex", "[0][1]overlay=x='40+t*60':y=100", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        .arg(&mov)
+        .status()
+        .unwrap()
+        .success());
+    let u = EditOrigin::User;
+    let t = Time::from_secs;
+    let mut e = Editor::new(Project::new("trk"));
+    e.project.settings = Settings { width: 320, height: 240, fps_num: 25, fps_den: 1 };
+    let m = e.apply(Command::ImportMedia { asset: probe::probe(&mov).unwrap() }, u).unwrap()[0].clone();
+    let v = e.project.tracks[0].id.clone();
+    let tt = e.project.tracks[2].id.clone();
+    e.apply(Command::AddClip { track: v, asset: m, source_in: t(0.0), source_out: t(3.0), start: Some(t(0.0)) }, u).unwrap();
+    let txt = e.apply(Command::AddText { track: tt, start: t(0.0), duration: t(2.0), text: "Мітка".into(), style: None }, u).unwrap()[0].clone();
+    // Центр квадрата на 0 с: (60, 120) з 320x240.
+    let f = track::follow(&e.project, &txt, t(0.0), (60.0 / 320.0, 120.0 / 240.0), 0.12).unwrap();
+    assert!(f.confidence > 0.8, "{}", f.confidence);
+    let last = f.x.last().unwrap();
+    // За ~2 с квадрат зсунувся на ~120 пікс = 0.375 ширини.
+    assert!((last.value - 0.375 * last.at.secs() as f32 / 2.0).abs() < 0.03, "{:?}", f.x);
+    assert!(f.y.iter().all(|k| k.value.abs() < 0.03), "{:?}", f.y);
+    e.apply(Command::SetKeys { clip: txt.clone(), param: Param::X, keys: f.x }, u).unwrap();
+    assert!(e.project.clip(&txt).unwrap().is_animated(Param::X));
+    let _ = std::fs::remove_dir_all(&dir);
+}

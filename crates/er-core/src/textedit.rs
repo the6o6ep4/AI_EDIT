@@ -146,6 +146,24 @@ pub fn source_to_timeline(p: &Project, track: &str, asset: &str, ranges: &[(Time
     merged
 }
 
+/// Де на таймлайні звучить момент `t` джерела `asset` (перший кліп доріжки `track`, що його містить).
+pub fn source_point_to_timeline(p: &Project, track: &str, asset: &str, t: Time) -> Option<Time> {
+    let tr = p.track(track)?;
+    tr.clips.iter().find_map(|c| match &c.kind {
+        ClipKind::Media { asset: a, source_in } if a == asset && t >= *source_in && t < *source_in + c.source_len() => Some(c.start + (t - *source_in).scale(1.0 / c.speed)),
+        _ => None,
+    })
+}
+
+/// Момент джерела, що звучить на таймлайні в `at` (кліп доріжки `track` з файлом `asset`).
+pub fn timeline_to_source(p: &Project, track: &str, asset: &str, at: Time) -> Option<Time> {
+    let tr = p.track(track)?;
+    tr.clips.iter().find_map(|c| match &c.kind {
+        ClipKind::Media { asset: a, source_in } if a == asset && at >= c.start && at < c.end() => Some(*source_in + (at - c.start).scale(c.speed)),
+        _ => None,
+    })
+}
+
 /// Команди вирізання діапазонів таймлайну зі зсувом, з кінця до початку.
 /// `track = None` — на всіх доріжках одразу (відео і звук лишаються синхронними).
 pub fn cut_commands(ranges: &[(Time, Time)], track: Option<&str>) -> Vec<Command> {

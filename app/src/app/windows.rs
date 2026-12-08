@@ -124,6 +124,7 @@ impl EditRoomApp {
     pub(super) fn poll_jobs(&mut self) {
         while let Ok(j) = self.jobs_rx.try_recv() {
             match j {
+                Job::Info(s) if s.is_empty() => {}
                 Job::Info(s) => self.toast(s, false),
                 Job::Error(s) => self.toast(s, true),
                 Job::ExportProgress(p) => self.export_progress = Some(p),
@@ -141,6 +142,10 @@ impl EditRoomApp {
                     }
                 }
                 Job::StabDone(clip, r) => self.stab_done(clip, r),
+                Job::Transcribed(a) => {
+                    self.transcribing.remove(&a);
+                }
+                Job::FollowDone(clip, r) => self.follow_done(clip, r),
                 Job::ToolDone { name, input, ok, summary, text } => self.tool_done(name, input, ok, summary, text),
                 Job::KeyChecked(r) => match r {
                     Ok(()) => self.key_status = format!("{}: ключ працює", self.key_status),

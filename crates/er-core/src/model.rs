@@ -1,7 +1,7 @@
 //! Модель проєкту: медіа, доріжки, кліпи. Серіалізується в JSON (`*.erproj`).
 
 use crate::audio::{AudioFx, MasterAudio};
-use crate::compose::{BlendMode, ChromaKey, Stabilize, TextAlign, TextAnim};
+use crate::compose::{BgRemove, BlendMode, ChromaKey, FrameInterp, Stabilize, TextAlign, TextAnim};
 use crate::grade::Grade;
 use crate::keys::{Keyframes, SpeedPoint, Transform};
 use crate::time::Time;
@@ -239,6 +239,12 @@ pub struct Clip {
     /// Стабілізація.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stabilize: Option<Stabilize>,
+    /// Проміжні кадри при сповільненні (оптичний потік / змішування).
+    #[serde(default, skip_serializing_if = "FrameInterp::is_none")]
+    pub interp: FrameInterp,
+    /// Вирізання нерухомого фону.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_remove: Option<BgRemove>,
 }
 
 impl Clip {

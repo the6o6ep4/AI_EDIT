@@ -10,6 +10,7 @@ pub mod filters;
 pub mod frames;
 pub mod inspect;
 pub mod probe;
+pub mod track;
 
 use std::path::PathBuf;
 

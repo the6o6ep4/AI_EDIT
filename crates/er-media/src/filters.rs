@@ -1,7 +1,7 @@
 //! Фільтри FFmpeg, спільні для прев'ю та експорту: кадрування, ефекти, кольори.
 //! Одні й ті самі рядки фільтрів використовуються в обох місцях, тому прев'ю збігається з результатом.
 
-use er_core::{AudioFx, Clip, Ease, Grade, WindowShape, Effect, FitMode, Framing, Key, Param, Time, TransitionKind};
+use er_core::{AudioFx, Clip, Ease, Effect, FitMode, Framing, FrameInterp, Grade, Key, Param, Time, TransitionKind, WindowShape};
 
 /// Вписує/заповнює кадр `w`x`h` з урахуванням масштабу і зсуву.
 pub fn framing(f: &Framing, w: u32, h: u32) -> String {
@@ -140,6 +140,9 @@ fn escape_path(p: &str) -> String {
 pub fn clip_look(c: &Clip, w: u32, h: u32, fps: &str, uid: &str) -> String {
     let (effects, grade) = (&c.effects, &c.grade);
     let mut parts: Vec<String> = vec![];
+    if let Some(b) = c.bg_remove {
+        parts.push(format!("format=yuva420p,backgroundkey=threshold={:.3}:similarity={:.3}:blend={:.3}", b.threshold, b.similarity, b.blend));
+    }
     if let Some(k) = c.chroma {
         parts.push(format!("format=yuva420p,chromakey=color=0x{:02x}{:02x}{:02x}:similarity={:.3}:blend={:.3}", k.color[0], k.color[1], k.color[2], k.similarity, k.blend));
         if k.despill {
@@ -150,6 +153,21 @@ pub fn clip_look(c: &Clip, w: u32, h: u32, fps: &str, uid: &str) -> String {
     parts.push(framing(&c.framing, w, h) + &grade_primary(grade) + &grade_secondary(grade, w, h, fps, uid));
     parts.extend(effects.iter().filter(|e| matches!(e, Effect::Zoom { .. })).map(|e| effect(e, w, h)));
     parts.join(",")
+}
+
+/// Проміжні кадри при сповільненні: спершу зменшуємо джерело до розміру кадру (обгортка),
+/// щоб оптичний потік рахувався швидше. Порожньо, якщо кліп не сповільнено.
+pub fn frame_interp(c: &Clip, w: u32, h: u32, fps: &str) -> String {
+    let slowed = c.speed < 0.999 || c.speed_curve.iter().any(|p| p.speed < 0.999);
+    if !slowed {
+        return String::new();
+    }
+    let pre = format!("scale={w}:{h}:force_original_aspect_ratio=increase:force_divisible_by=2,");
+    match c.interp {
+        FrameInterp::None => String::new(),
+        FrameInterp::Blend => format!("{pre}framerate=fps={fps}:interp_start=0:interp_end=255:scene=8,"),
+        FrameInterp::Flow => format!("{pre}minterpolate=fps={fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1:scd=fdiff,"),
+    }
 }
 
 /// Назва переходу для фільтра `xfade`. `None` — перехід робиться через `fade` з чорного.
