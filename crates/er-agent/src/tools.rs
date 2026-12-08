@@ -16,6 +16,8 @@ const FRAME_WIDTH: u32 = 512;
 pub struct ToolCtx {
     pub editor: Arc<Mutex<Editor>>,
     pub origin: EditOrigin,
+    /// Якщо задано — усі зміни виклику зливаються в один крок скасування (кнопки в інтерфейсі).
+    pub merge: Option<String>,
 }
 
 /// Що інструмент просить зробити цикл агента.
@@ -74,6 +76,8 @@ pub struct GetTranscript {
     pub asset_id: String,
     pub start_sec: Option<f64>,
     pub end_sec: Option<f64>,
+    /// Пословно з таймкодами кожного слова (для точного монтажу за текстом).
+    pub words: Option<bool>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -400,6 +404,60 @@ pub struct MasterArg {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct ProbeArg {
+    pub asset_id: String,
+    /// Також виміряти гучність (EBU R128: LUFS, справжній пік). Довше на кілька секунд.
+    pub loudness: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct FillersArg {
+    pub asset_id: String,
+    /// Також змістовні паразити («ну», «типу», «коротше», «like», «you know»). Типово лише вагання («е-е», «ммм»).
+    pub extended: Option<bool>,
+    /// Лише показати знайдене, нічого не вирізати.
+    pub dry_run: Option<bool>,
+    /// Доріжка, за кліпами якої рахувати час (типово перша відеодоріжка з цим файлом).
+    pub track_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SrcRange {
+    /// Початок у секундах ДЖЕРЕЛА (як у get_transcript).
+    pub start: f64,
+    pub end: f64,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct RemoveSourceRanges {
+    pub asset_id: String,
+    /// Відрізки джерела для вирізання: невдалі дублі, зайві фрази, помилки.
+    pub ranges: Vec<SrcRange>,
+    /// Доріжка, за кліпами якої рахувати час (типово перша доріжка з цим файлом).
+    pub track_id: Option<String>,
+    /// Різати всі доріжки разом, щоб звук, відео й титри лишились синхронними (типово так).
+    pub sync: Option<bool>,
+    /// Запас з кожного боку, с (типово 0.03).
+    pub padding_sec: Option<f64>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ReframeArg {
+    /// "9:16", "1:1", "4:5" або "16:9".
+    pub aspect: String,
+    /// Шукати головний об'єкт у кожному кліпі й тримати його в кадрі (типово так). Інакше — по центру.
+    pub auto_focus: Option<bool>,
+    /// Додаткове наближення 1–2 (типово 1).
+    pub zoom: Option<f32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CheckArg {
+    /// Також відрендерити монтаж у малій роздільності й перевірити чорні кадри, тишу, застиглі кадри, гучність. Типово так.
+    pub render: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct ChromaArg {
     pub clip_id: String,
     /// false — вимкнути хромакей.
@@ -576,6 +634,8 @@ pub struct GenerateCaptions {
 #[derive(Deserialize, JsonSchema)]
 pub struct RemoveSilences {
     pub track_id: String,
+    /// Різати всі доріжки разом, щоб відео, звук і титри лишились синхронними (типово так).
+    pub sync: Option<bool>,
     /// Мінімальна тривалість паузи, яку прибираємо (типово 0.6 с).
     pub min_sec: Option<f64>,
     /// Скільки тиші лишити з кожного боку (типово 0.1 с).
@@ -646,7 +706,8 @@ pub fn definitions() -> Vec<Value> {
         tool::<GetTimeline>("get_timeline", "Кліпи на таймлайні в діапазоні: id, доріжка, межі на таймлайні, джерело, швидкість, ефекти, переходи, тексти."),
         tool::<Empty>("list_media", "Список імпортованих файлів: id, назва, тривалість, чи є відео/звук, чи готовий аналіз."),
         tool::<AssetArg>("get_media_analysis", "Аналіз файлу: сцени (межі та опис), ділянки тиші, кількість сегментів транскрипту."),
-        tool::<GetTranscript>("get_transcript", "Транскрипт мови файлу з таймкодами (сегменти)."),
+        tool::<GetTranscript>("get_transcript", "Транскрипт мови файлу з таймкодами: фрази або пословно (words=true). Час — у секундах джерела."),
+        tool::<ProbeArg>("probe_media", "Технічні дані файлу (ffprobe): кодек, роздільність, частота кадрів і змінна частота, HDR, поворот, бітрейт, звукові доріжки; за бажанням гучність LUFS."),
         tool::<ViewFrames>("view_frames", "Подивитися кадри файлу-джерела у вказані моменти (до 6 зображень)."),
         tool::<PreviewFrames>("render_preview_frames", "Подивитися, як виглядає змонтований таймлайн у вказані моменти (до 6 кадрів). Використовуй для самоперевірки."),
         tool::<AddClip>("add_clip", "Додати фрагмент файлу на відео- або аудіодоріжку."),
@@ -668,6 +729,11 @@ pub fn definitions() -> Vec<Value> {
         tool::<TrackMixArg>("set_track_mix", "Мікшер доріжки: гучність у дБ, панорама, соло, автоприглушення музики під голос (ducking)."),
         tool::<AudioFxArg>("set_audio_effects", "Звукові ефекти кліпа: пресет clean_voice для мови або вручну шумозаглушення, еквалайзер, компресор."),
         tool::<MasterArg>("set_master_audio", "Майстер-звук: нормалізація гучності експорту (LUFS) і обмежувач піків."),
+        tool::<FillersArg>("remove_filler_words", "Вирізати слова-паразити й вагання («е-е», «ммм», за бажанням «ну», «типу») за пословним транскриптом, синхронно на всіх доріжках."),
+        tool::<AssetArg>("find_retakes", "Знайти повторні дублі: людина почала фразу, збилась і сказала знову. Повертає відрізки джерела, які варто вирізати (лишаємо останню спробу)."),
+        tool::<RemoveSourceRanges>("remove_source_ranges", "Монтаж за текстом: вирізати відрізки ДЖЕРЕЛА (з транскрипту) з усіх кліпів цього файлу, зі зсувом, синхронно на всіх доріжках."),
+        tool::<ReframeArg>("reframe", "Перевести проєкт в інші пропорції (напр. 9:16 для Reels/TikTok) і в кожному відеокліпі тримати головний об'єкт у кадрі."),
+        tool::<CheckArg>("check_timeline", "Самоперевірка монтажу: дірки, накладання, дуже короткі кліпи, текст поза відео, відсутні файли; з render=true — чорні кадри, тиша, застиглий кадр і гучність готового рендера."),
         tool::<ChromaArg>("chroma_key", "Хромакей: прибрати зелений/синій фон кліпа, щоб під ним було видно нижню доріжку."),
         tool::<BlendModeArg>("set_blend_mode", "Режим накладання відеодоріжки на нижні шари (множення, екран, перекриття тощо)."),
         tool::<StabilizeArg>("stabilize", "Стабілізація тремтячого відео. accurate=true робить аналіз руху (кілька секунд на хвилину відео)."),
@@ -679,7 +745,7 @@ pub fn definitions() -> Vec<Value> {
         tool::<AddText>("add_text", "Додати текст/титр на текстову доріжку."),
         tool::<EditText>("edit_text", "Змінити текст текстового кліпа."),
         tool::<GenerateCaptions>("generate_captions", "Створити субтитри з транскрипту файлу для кліпів цього файлу на першій відеодоріжці (з урахуванням нарізки та швидкості)."),
-        tool::<RemoveSilences>("remove_silences", "Прибрати паузи (тишу) з кліпів доріжки за даними аналізу, зі зсувом."),
+        tool::<RemoveSilences>("remove_silences", "Прибрати паузи (тишу) з кліпів доріжки за даними аналізу, зі зсувом (типово синхронно на всіх доріжках)."),
         tool::<AddTrack>("add_track", "Додати нову доріжку."),
         tool::<SetFormat>("set_format", "Змінити пропорції кадру проєкту."),
         tool::<AddMarker>("add_marker", "Поставити маркер з нотаткою для людини."),
@@ -717,7 +783,7 @@ pub async fn execute(name: &str, input: &Value, ctx: &ToolCtx) -> ToolResult {
 fn edit(ctx: &ToolCtx, cmd: Command) -> Result<ToolResult, ToolResult> {
     let label = cmd.describe();
     let mut ed = ctx.editor.lock().unwrap();
-    match ed.apply(cmd, ctx.origin) {
+    match ed.apply_merged(cmd, ctx.origin, ctx.merge.as_deref()) {
         Ok(changed) => Ok(ToolResult {
             content: vec![json!({"type":"text","text": format!("OK. {label}. Змінено: {}", changed.join(", "))})],
             is_error: false,
@@ -734,7 +800,7 @@ fn edit_many(ctx: &ToolCtx, cmds: Vec<Command>, summary: String) -> Result<ToolR
     let mut changed = vec![];
     let mut ed = ctx.editor.lock().unwrap();
     for c in cmds {
-        match ed.apply(c, ctx.origin) {
+        match ed.apply_merged(c, ctx.origin, ctx.merge.as_deref()) {
             Ok(ch) => changed.extend(ch),
             Err(e) => return Err(ToolResult::error(format!("{e} (частину змін уже застосовано: {})", changed.len()))),
         }
@@ -789,6 +855,13 @@ async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, Too
             }
             let s = t(a.start_sec.unwrap_or(0.0));
             let e = a.end_sec.map(t).unwrap_or(m.duration);
+            if a.words == Some(true) {
+                if m.analysis.words.is_empty() {
+                    return Err(ToolResult::error("пословного транскрипту немає (файл розпізнано старою версією); використовуй фрази"));
+                }
+                let ws: Vec<String> = m.analysis.words.iter().filter(|w| w.end > s && w.start < e).map(|w| format!("{:.2}-{:.2} {}", w.start.secs(), w.end.secs(), w.text.trim())).collect();
+                return Ok(ToolResult::text(format!("Прочитав слова «{}»", m.name), ws.join("\n")));
+            }
             let lines: Vec<String> = m
                 .analysis
                 .transcript
@@ -1074,6 +1147,143 @@ async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, Too
             }
             edit(ctx, Command::SetMaster { master: m })
         }
+        "probe_media" => {
+            let a: ProbeArg = parse(input)?;
+            let (path, name, has_audio) = {
+                let ed = ctx.editor.lock().unwrap();
+                let m = ed.project.asset(&a.asset_id).ok_or_else(|| ToolResult::error(format!("немає медіа {}", a.asset_id)))?;
+                (PathBuf::from(&m.path), m.name.clone(), m.has_audio)
+            };
+            let want_loud = a.loudness.unwrap_or(false) && has_audio;
+            let v = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+                let mut v = er_media::inspect::probe_details(&path)?;
+                if want_loud {
+                    v["loudness"] = json!(er_media::inspect::loudness(&path, None).ok());
+                }
+                Ok(v)
+            })
+            .await
+            .map_err(|e| ToolResult::error(e.to_string()))?
+            .map_err(|e| ToolResult::error(format!("{e:#}")))?;
+            Ok(ToolResult::text(format!("Перевірив файл «{name}»"), v.to_string()))
+        }
+        "remove_filler_words" => {
+            let a: FillersArg = parse(input)?;
+            let (found, track) = {
+                let ed = ctx.editor.lock().unwrap();
+                let m = ed.project.asset(&a.asset_id).ok_or_else(|| ToolResult::error(format!("немає медіа {}", a.asset_id)))?;
+                if m.analysis.words.is_empty() {
+                    return Err(ToolResult::error("немає пословного транскрипту: потрібне розпізнавання мови (whisper) для цього файлу"));
+                }
+                let track = asset_track(&ed.project, &a.asset_id, a.track_id.as_deref())?;
+                (er_core::textedit::fillers(&m.analysis.words, a.extended.unwrap_or(false)), track)
+            };
+            let list: Vec<String> = found.iter().map(|f| format!("{:.2}-{:.2} «{}»", f.start.secs(), f.end.secs(), f.text)).collect();
+            if found.is_empty() {
+                return Ok(ToolResult::text("Слів-паразитів не знайдено", "Не знайдено."));
+            }
+            if a.dry_run == Some(true) {
+                return Ok(ToolResult::text(format!("Знайшов {} паразитів", found.len()), format!("Знайдено (секунди джерела):\n{}", list.join("\n"))));
+            }
+            let ranges: Vec<(Time, Time)> = found.iter().map(|f| (f.start, f.end)).collect();
+            let cmds = {
+                let ed = ctx.editor.lock().unwrap();
+                let tl = er_core::textedit::source_to_timeline(&ed.project, &track, &a.asset_id, &ranges, Time::from_secs(0.02));
+                er_core::textedit::cut_commands(&tl, None)
+            };
+            let n = cmds.len();
+            let mut r = edit_many(ctx, cmds, format!("Прибрано {n} слів-паразитів"))?;
+            r.content = vec![json!({"type":"text","text": format!("Вирізано {n} фрагментів:\n{}", list.join("\n"))})];
+            Ok(r)
+        }
+        "find_retakes" => {
+            let a: AssetArg = parse(input)?;
+            let ed = ctx.editor.lock().unwrap();
+            let m = ed.project.asset(&a.asset_id).ok_or_else(|| ToolResult::error(format!("немає медіа {}", a.asset_id)))?;
+            if m.analysis.transcript.is_empty() {
+                return Err(ToolResult::error("транскрипту немає"));
+            }
+            let r = er_core::textedit::retakes(&m.analysis.transcript);
+            if r.is_empty() {
+                return Ok(ToolResult::text("Повторних дублів не знайдено", "Не знайдено. Перевір транскрипт сам: обірвані фрази, помилки, «ще раз»."));
+            }
+            let lines: Vec<String> = r.iter().map(|x| format!("вирізати {:.2}-{:.2} «{}» → лишається з {:.2} «{}»", x.bad.start.secs(), x.bad.end.secs(), x.bad.text, x.kept_at.secs(), x.kept_text)).collect();
+            Ok(ToolResult::text(format!("Знайшов {} повторних дублів", r.len()), format!("Кандидати (секунди джерела; перевір і виріж через remove_source_ranges):\n{}", lines.join("\n"))))
+        }
+        "remove_source_ranges" => {
+            let a: RemoveSourceRanges = parse(input)?;
+            if a.ranges.is_empty() {
+                return Err(ToolResult::error("ranges порожній"));
+            }
+            let ranges: Vec<(Time, Time)> = a.ranges.iter().filter(|r| r.end > r.start).map(|r| (t(r.start), t(r.end))).collect();
+            let cmds = {
+                let ed = ctx.editor.lock().unwrap();
+                ed.project.asset(&a.asset_id).ok_or_else(|| ToolResult::error(format!("немає медіа {}", a.asset_id)))?;
+                let track = asset_track(&ed.project, &a.asset_id, a.track_id.as_deref())?;
+                let tl = er_core::textedit::source_to_timeline(&ed.project, &track, &a.asset_id, &ranges, t(a.padding_sec.unwrap_or(0.03)));
+                er_core::textedit::cut_commands(&tl, if a.sync.unwrap_or(true) { None } else { Some(track.as_str()) })
+            };
+            if cmds.is_empty() {
+                return Err(ToolResult::error("ці відрізки джерела не потрапляють у кліпи на таймлайні"));
+            }
+            let n = cmds.len();
+            edit_many(ctx, cmds, format!("Вирізано {n} відрізків за текстом"))
+        }
+        "reframe" => {
+            let a: ReframeArg = parse(input)?;
+            let (w, h) = aspect_size(&a.aspect)?;
+            let zoom = a.zoom.unwrap_or(1.0).clamp(1.0, 2.0);
+            let auto = a.auto_focus.unwrap_or(true);
+            let (settings, jobs) = {
+                let ed = ctx.editor.lock().unwrap();
+                let p = &ed.project;
+                let mut s = p.settings.clone();
+                s.width = w;
+                s.height = h;
+                let mut jobs = vec![];
+                for tr in p.tracks.iter().filter(|t| t.kind == TrackKind::Video) {
+                    for c in tr.clips.iter().filter(|c| !c.locked) {
+                        let ClipKind::Media { asset, source_in } = &c.kind else { continue };
+                        let Some(m) = p.asset(asset).filter(|m| m.has_video) else { continue };
+                        jobs.push((c.id.clone(), PathBuf::from(&m.path), *source_in, c.source_len(), (m.width, m.height)));
+                    }
+                }
+                (s, jobs)
+            };
+            let focus = tokio::task::spawn_blocking(move || {
+                jobs.into_iter()
+                    .map(|(id, path, s, l, src)| {
+                        let c = if auto { er_media::inspect::subject_center(&path, s, l, 8).unwrap_or((0.5, 0.5)) } else { (0.5, 0.5) };
+                        (id, src, c)
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|e| ToolResult::error(e.to_string()))?;
+            let mut cmds = vec![Command::SetSettings { settings }];
+            let mut notes = vec![];
+            for (id, src, (cx, cy)) in focus {
+                let framing = Framing::focus(src, (w, h), cx, cy, zoom);
+                notes.push(format!("{id}: об'єкт ≈ x {:.0}%, y {:.0}% → зсув {:.2}, {:.2}", cx * 100.0, cy * 100.0, framing.pan_x, framing.pan_y));
+                cmds.push(Command::SetFraming { clip: id, framing });
+            }
+            let mut r = edit_many(ctx, cmds, format!("Рефрейм у {}", a.aspect))?;
+            r.content = vec![json!({"type":"text","text": format!("Формат {w}x{h}. Кадрування:\n{}\nПеревір render_preview_frames; зсув кліпа можна поправити через set_framing.", notes.join("\n"))})];
+            Ok(r)
+        }
+        "check_timeline" => {
+            let a: CheckArg = parse(input)?;
+            let p = ctx.editor.lock().unwrap().project.clone();
+            let mut v = json!({"duration_sec": r2(p.duration()), "issues": structural_issues(&p)});
+            if a.render.unwrap_or(true) && p.duration() > Time::ZERO {
+                let rc = tokio::task::spawn_blocking(move || er_media::inspect::render_check(&p)).await.map_err(|e| ToolResult::error(e.to_string()))?;
+                match rc {
+                    Ok(rc) => v["render"] = json!(rc),
+                    Err(e) => v["render_error"] = json!(format!("{e:#}")),
+                }
+            }
+            Ok(ToolResult::text("Перевірив монтаж", v.to_string()))
+        }
         "chroma_key" => {
             let a: ChromaArg = parse(input)?;
             let cur = ctx.editor.lock().unwrap().project.clip(&a.clip_id).map(|c| c.chroma).ok_or_else(|| ToolResult::error(format!("немає кліпа {}", a.clip_id)))?;
@@ -1173,7 +1383,7 @@ async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, Too
             }
             let track = {
                 let mut ed = ctx.editor.lock().unwrap();
-                ed.apply(Command::AddTrack { kind: TrackKind::Text, name: Some("Субтитри".into()), index: None }, ctx.origin).map_err(|e| ToolResult::error(e.to_string()))?.remove(0)
+                ed.apply_merged(Command::AddTrack { kind: TrackKind::Text, name: Some("Субтитри".into()), index: None }, ctx.origin, ctx.merge.as_deref()).map_err(|e| ToolResult::error(e.to_string()))?.remove(0)
             };
             let style = TextStyle { size: 46.0, y: pos_y(a.position.unwrap_or(Position::Bottom)), background: true, outline: false, ..Default::default() };
             let cmds = er_core::srt::subtitle_commands(&track, &items, &style);
@@ -1266,7 +1476,7 @@ async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, Too
             let a: RemoveSilences = parse(input)?;
             let cmds = {
                 let ed = ctx.editor.lock().unwrap();
-                silence_cuts(&ed.project, &a.track_id, a.min_sec.unwrap_or(0.6), a.padding_sec.unwrap_or(0.1)).map_err(ToolResult::error)?
+                silence_cuts(&ed.project, &a.track_id, a.min_sec.unwrap_or(0.6), a.padding_sec.unwrap_or(0.1), a.sync.unwrap_or(true)).map_err(ToolResult::error)?
             };
             let n = cmds.len();
             if n == 0 {
@@ -1285,13 +1495,7 @@ async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, Too
         }
         "set_format" => {
             let a: SetFormat = parse(input)?;
-            let (w, h) = match a.aspect.as_str() {
-                "16:9" => (1920, 1080),
-                "9:16" => (1080, 1920),
-                "1:1" => (1080, 1080),
-                "4:5" => (1080, 1350),
-                other => return Err(ToolResult::error(format!("невідомі пропорції {other}"))),
-            };
+            let (w, h) = aspect_size(&a.aspect)?;
             let mut s = ctx.editor.lock().unwrap().project.settings.clone();
             s.width = w;
             s.height = h;
@@ -1329,6 +1533,81 @@ fn pos_y(p: Position) -> f32 {
         Position::Center => 0.5,
         Position::Bottom => 0.85,
     }
+}
+
+fn aspect_size(a: &str) -> Result<(u32, u32), ToolResult> {
+    Ok(match a {
+        "16:9" => (1920, 1080),
+        "9:16" => (1080, 1920),
+        "1:1" => (1080, 1080),
+        "4:5" => (1080, 1350),
+        other => return Err(ToolResult::error(format!("невідомі пропорції {other}; можна 16:9, 9:16, 1:1, 4:5"))),
+    })
+}
+
+/// Доріжка, за кліпами якої переводимо час джерела в час таймлайну.
+fn asset_track(p: &Project, asset: &str, track: Option<&str>) -> Result<String, ToolResult> {
+    if let Some(t) = track {
+        return p.track(t).map(|t| t.id.clone()).ok_or_else(|| ToolResult::error(format!("немає доріжки {t}")));
+    }
+    let has = |t: &&Track| t.clips.iter().any(|c| matches!(&c.kind, ClipKind::Media { asset: a, .. } if a == asset));
+    p.tracks
+        .iter()
+        .filter(|t| t.kind == TrackKind::Video)
+        .find(has)
+        .or_else(|| p.tracks.iter().find(has))
+        .map(|t| t.id.clone())
+        .ok_or_else(|| ToolResult::error("цього файлу немає на таймлайні"))
+}
+
+/// Структурні проблеми монтажу без рендера.
+pub fn structural_issues(p: &Project) -> Vec<String> {
+    let mut out = vec![];
+    let total = p.duration();
+    // Дірки: моменти, де жодна видима відеодоріжка не має кліпа (чорний кадр).
+    let mut spans: Vec<(Time, Time)> = p.tracks.iter().filter(|t| t.kind == TrackKind::Video && !t.hidden).flat_map(|t| t.clips.iter().map(|c| (c.start, c.end()))).collect();
+    spans.sort_by_key(|s| s.0);
+    let video_end = spans.iter().map(|s| s.1).max().unwrap_or(Time::ZERO);
+    if spans.is_empty() {
+        out.push("немає жодного відеокліпа".into());
+    } else {
+        let mut at = Time::ZERO;
+        for (s, e) in &spans {
+            if *s - at > Time::from_secs(0.04) {
+                out.push(format!("дірка (чорний кадр): {:.2}-{:.2} с", at.secs(), s.secs()));
+            }
+            at = at.max(*e);
+        }
+        if total - at > Time::from_secs(0.04) {
+            out.push(format!("після {:.2} с немає відео до кінця ({:.2} с)", at.secs(), total.secs()));
+        }
+    }
+    for tr in &p.tracks {
+        for w in tr.clips.windows(2) {
+            if w[1].start < w[0].end() - Time::from_secs(0.001) && w[1].transition_in.is_none() {
+                out.push(format!("накладання на {}: {} і {}", tr.name, w[0].id, w[1].id));
+            }
+        }
+        for c in &tr.clips {
+            if c.duration < Time::from_secs(0.25) {
+                out.push(format!("дуже короткий кліп {} ({:.2} с) на {}", c.id, c.duration.secs(), tr.name));
+            }
+            if let ClipKind::Media { asset, source_in } = &c.kind {
+                match p.asset(asset) {
+                    Some(m) if !std::path::Path::new(&m.path).exists() => out.push(format!("файл «{}» не знайдено на диску", m.name)),
+                    Some(m) if *source_in + c.source_len() > m.duration + Time::from_secs(0.05) => out.push(format!("кліп {} виходить за кінець файлу «{}»", c.id, m.name)),
+                    None => out.push(format!("кліп {} посилається на відсутнє медіа", c.id)),
+                    _ => {}
+                }
+            }
+            if tr.kind == TrackKind::Text && c.end() > video_end + Time::from_secs(0.05) {
+                out.push(format!("текст {} триває після кінця відео", c.id));
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn parse_hex(s: &str) -> Option<[u8; 3]> {
@@ -1464,7 +1743,7 @@ pub fn timeline_json(p: &Project, s: Time, e: Time) -> Value {
 }
 
 /// Команди CutRange для пауз у кліпах доріжки. Ідемо з кінця, щоб координати не зсувались.
-pub fn silence_cuts(p: &Project, track: &str, min_sec: f64, pad: f64) -> Result<Vec<Command>, String> {
+pub fn silence_cuts(p: &Project, track: &str, min_sec: f64, pad: f64, sync: bool) -> Result<Vec<Command>, String> {
     let tr = p.track(track).ok_or(format!("немає доріжки {track}"))?;
     let mut ranges: Vec<(Time, Time)> = vec![];
     for c in &tr.clips {
@@ -1486,8 +1765,8 @@ pub fn silence_cuts(p: &Project, track: &str, min_sec: f64, pad: f64) -> Result<
             ranges.push((ts, te));
         }
     }
-    ranges.sort_by_key(|r| std::cmp::Reverse(r.0));
-    Ok(ranges.into_iter().map(|(s, e)| Command::CutRange { track: Some(track.to_string()), start: s, end: e, ripple: true }).collect())
+    ranges.sort_by_key(|r| r.0);
+    Ok(er_core::textedit::cut_commands(&ranges, (!sync).then_some(track)))
 }
 
 /// Субтитри для кліпів файлу на першій відеодоріжці.
@@ -1587,7 +1866,7 @@ mod tests {
         ];
         let m = e.apply(Command::ImportMedia { asset }, EditOrigin::User).unwrap()[0].clone();
         let v = e.project.tracks[0].id.clone();
-        (ToolCtx { editor: Arc::new(Mutex::new(e)), origin: EditOrigin::Agent { run: 1 } }, m, v)
+        (ToolCtx { editor: Arc::new(Mutex::new(e)), origin: EditOrigin::Agent { run: 1 }, merge: None }, m, v)
     }
 
     #[test]
@@ -1661,6 +1940,51 @@ mod tests {
         let r = execute("export_subtitles", &json!({}), &ctx).await;
         let body = r.content[0]["text"].as_str().unwrap();
         assert!(body.contains("00:00:02,000 --> 00:00:03,500") && body.contains("Ім'я"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn text_based_editing_tools() {
+        let (ctx, m, v) = setup();
+        {
+            let mut ed = ctx.editor.lock().unwrap();
+            let w = |s: f64, e: f64, x: &str| Word { start: t(s), end: t(e), text: x.into() };
+            let mut a = ed.project.asset(&m).unwrap().clone();
+            a.analysis.words = vec![w(1.0, 1.4, " Привіт"), w(1.5, 2.0, " е-е"), w(2.1, 2.5, " всім")];
+            a.analysis.transcript = vec![w(10.0, 12.0, "Сьогодні ми почнемо"), w(12.5, 16.0, "Сьогодні ми почнемо з монтажу.")];
+            ed.project.media[0] = a;
+        }
+        execute("add_clip", &json!({"track_id": v, "asset_id": m, "source_start_sec": 0.0, "source_end_sec": 20.0}), &ctx).await;
+        // Звук того самого файлу на аудіодоріжці — має різатися синхронно.
+        let at = ctx.editor.lock().unwrap().project.tracks[1].id.clone();
+        execute("add_clip", &json!({"track_id": at, "asset_id": m, "source_start_sec": 0.0, "source_end_sec": 20.0}), &ctx).await;
+        let r = execute("remove_filler_words", &json!({"asset_id": m, "dry_run": true}), &ctx).await;
+        assert!(r.content[0]["text"].as_str().unwrap().contains("1.50-2.00"), "{:?}", r.content);
+        let r = execute("remove_filler_words", &json!({"asset_id": m}), &ctx).await;
+        assert!(!r.is_error, "{:?}", r.content);
+        {
+            let ed = ctx.editor.lock().unwrap();
+            let d = 20.0 - 0.54;
+            assert!((ed.project.tracks[0].end().secs() - d).abs() < 1e-3, "{}", ed.project.tracks[0].end());
+            assert_eq!(ed.project.tracks[0].end(), ed.project.tracks[1].end());
+        }
+        let r = execute("find_retakes", &json!({"asset_id": m}), &ctx).await;
+        assert!(r.content[0]["text"].as_str().unwrap().contains("вирізати 10.00-12.50"), "{:?}", r.content);
+        let r = execute("remove_source_ranges", &json!({"asset_id": m, "ranges": [{"start": 10.0, "end": 12.5}], "padding_sec": 0.0}), &ctx).await;
+        assert!(!r.is_error, "{:?}", r.content);
+        {
+            let ed = ctx.editor.lock().unwrap();
+            assert!((ed.project.tracks[0].end().secs() - (20.0 - 0.54 - 2.5)).abs() < 1e-3, "{}", ed.project.tracks[0].end());
+        }
+        let r = execute("reframe", &json!({"aspect": "9:16", "auto_focus": false}), &ctx).await;
+        assert!(!r.is_error, "{:?}", r.content);
+        {
+            let ed = ctx.editor.lock().unwrap();
+            assert_eq!((ed.project.settings.width, ed.project.settings.height), (1080, 1920));
+            assert!(ed.project.tracks[0].clips.iter().all(|c| c.framing.mode == FitMode::Fill));
+        }
+        let r = execute("check_timeline", &json!({"render": false}), &ctx).await;
+        let body = r.content[0]["text"].as_str().unwrap();
+        assert!(body.contains("не знайдено на диску"), "{body}");
     }
 
     #[test]

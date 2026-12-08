@@ -141,6 +141,7 @@ impl EditRoomApp {
                     }
                 }
                 Job::StabDone(clip, r) => self.stab_done(clip, r),
+                Job::ToolDone { name, input, ok, summary, text } => self.tool_done(name, input, ok, summary, text),
                 Job::KeyChecked(r) => match r {
                     Ok(()) => self.key_status = format!("{}: ключ працює", self.key_status),
                     Err(e) => self.key_status = format!("Ключ не пройшов перевірку: {e}"),

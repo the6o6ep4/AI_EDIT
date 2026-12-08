@@ -45,7 +45,11 @@ pub struct Word {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct MediaAnalysis {
     pub scenes: Vec<Scene>,
+    /// Транскрипт сегментами (фрази).
     pub transcript: Vec<Word>,
+    /// Пословний транскрипт (для монтажу за текстом і вирізання паразитів).
+    #[serde(default)]
+    pub words: Vec<Word>,
     pub silences: Vec<(Time, Time)>,
     pub beats: Vec<Time>,
 }
@@ -139,6 +143,18 @@ impl Default for Framing {
 impl Framing {
     pub fn is_default(&self) -> bool {
         *self == Framing::default()
+    }
+
+    /// Заповнити кадр `out_w`x`out_h` джерелом `src_w`x`src_h` так, щоб точка (cx, cy)
+    /// (частки кадру джерела) опинилась якомога ближче до центру.
+    pub fn focus(src: (u32, u32), out: (u32, u32), cx: f32, cy: f32, zoom: f32) -> Framing {
+        let (sw, sh) = (src.0.max(1) as f32, src.1.max(1) as f32);
+        let (w, h) = (out.0.max(1) as f32, out.1.max(1) as f32);
+        let z = zoom.max(1.0);
+        let k = (w / sw).max(h / sh) * z;
+        let (iw, ih) = (sw * k, sh * k);
+        let pan = |c: f32, i: f32, o: f32| if i - o > 1.0 { ((c * i - o / 2.0) / (i - o)).clamp(0.0, 1.0) * 2.0 - 1.0 } else { 0.0 };
+        Framing { mode: FitMode::Fill, zoom: z, pan_x: pan(cx, iw, w), pan_y: pan(cy, ih, h) }
     }
 }
 
@@ -394,5 +410,20 @@ impl Project {
 
     pub fn from_json(s: &str) -> serde_json::Result<Project> {
         serde_json::from_str(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn framing_focus() {
+        // 16:9 → 9:16, об'єкт праворуч на 3/4 ширини.
+        let f = Framing::focus((1920, 1080), (1080, 1920), 0.75, 0.5, 1.0);
+        assert_eq!(f.mode, FitMode::Fill);
+        assert!((f.pan_x - 0.731).abs() < 0.01, "{}", f.pan_x);
+        assert_eq!(f.pan_y, 0.0);
+        assert_eq!(Framing::focus((1920, 1080), (1080, 1920), 1.0, 0.5, 1.0).pan_x, 1.0);
     }
 }

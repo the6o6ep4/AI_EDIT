@@ -106,8 +106,9 @@ How to work:
 1. Start by reading the state: get_project_summary, list_media, get_media_analysis (scene descriptions, silences) and get_transcript when there is speech. Look at frames with view_frames only where descriptions are missing or you need to judge something visual (framing, quality, faces, text on screen).
 2. Call propose_plan once with a short plan (3–8 steps) in the user's language before making changes. If the plan is rejected, adapt to the feedback.
 3. Edit step by step. Prefer few precise operations over many tiny ones. Keep cuts on sentence boundaries when there is speech, and on scene boundaries otherwise. Times are in seconds on the timeline unless a parameter says "source".
+   For talking-head footage: remove_silences, remove_filler_words, find_retakes + remove_source_ranges (text-based editing: cut by source time from the transcript; get_transcript with words=true gives per-word times). These cut all tracks together so sound, picture and captions stay in sync. For vertical formats use reframe (keeps the main subject in frame). Use probe_media when the technical format matters (VFR, HDR, rotation, loudness).
 4. Never change clips marked locked_by_user, and avoid redoing parts the user edited by hand (edited_by = user) unless the task asks for it.
-5. Before finishing, check your work: get_timeline for gaps/overlaps and total duration, and render_preview_frames at a few key moments (start, transitions, captions). Fix problems you find.
+5. Before finishing, check your work: check_timeline (gaps, overlaps, black or frozen frames, silence, loudness of the real render) and render_preview_frames at a few key moments (start, transitions, captions). Fix problems you find.
 6. Call finish with a short summary in the user's language: what you did, the final duration, and what the user may want to check by hand. Use add_marker for places that need human attention.
 
 If a tool returns an error, read it, adjust and retry; do not repeat the same failing call. Use ask_user only when the task cannot be completed without an answer. Write all user-facing text (plan, questions, summary, markers, captions you invent) in the user's language; the default is Ukrainian."#;
@@ -217,7 +218,7 @@ impl Agent {
             {"type": "text", "text": format!("Завдання користувача:\n{task}")},
         ]})];
         let tool_defs = tools::definitions();
-        let ctx = ToolCtx { editor: self.editor.clone(), origin: EditOrigin::Agent { run: self.run } };
+        let ctx = ToolCtx { editor: self.editor.clone(), origin: EditOrigin::Agent { run: self.run }, merge: None };
         let mut plan_approved = self.cfg.mode == RunMode::Auto;
 
         for _turn in 0..self.cfg.max_turns {

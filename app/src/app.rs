@@ -2,6 +2,7 @@
 
 mod color_ui;
 mod compose_ui;
+mod tools_ui;
 mod mixer;
 mod panels;
 mod windows;
@@ -95,6 +96,8 @@ enum Job {
     KeyChecked(Result<(), String>),
     /// Точний аналіз тремтіння завершено для кліпа.
     StabDone(String, Result<StabAnalysis, String>),
+    /// Інструмент з меню «Інструменти» завершився.
+    ToolDone { name: String, input: serde_json::Value, ok: bool, summary: String, text: String },
 }
 
 /// Що бере піпетка з прев'ю.
@@ -201,6 +204,10 @@ pub struct EditRoomApp {
     /// Кліпи, для яких зараз іде аналіз стабілізації.
     stab_running: std::collections::HashSet<String>,
     show_mixer: bool,
+    egui_ctx: egui::Context,
+    /// Інструмент, що зараз працює (текст для індикатора).
+    tool_busy: Option<String>,
+    report: Option<tools_ui::Report>,
     meter_disp: [f32; 2],
 }
 
@@ -252,6 +259,9 @@ impl EditRoomApp {
             color_pick: None,
             stab_running: Default::default(),
             show_mixer: false,
+            egui_ctx: cc.egui_ctx.clone(),
+            tool_busy: None,
+            report: None,
             meter_disp: [0.0; 2],
             rename_track: None,
         }
@@ -885,6 +895,7 @@ impl eframe::App for EditRoomApp {
         self.settings_window(&ctx);
         self.export_window(&ctx);
         self.mixer_window(&ctx);
+        self.report_window(&ctx);
         self.rename_window(&ctx);
     }
 

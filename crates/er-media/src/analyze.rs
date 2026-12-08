@@ -14,7 +14,9 @@ pub fn analyze(path: &Path, duration: Time, has_video: bool, has_audio: bool, wh
     if has_audio {
         a.silences = detect_silences(path, -35.0, 0.5)?;
         if let Some(w) = whisper {
-            a.transcript = transcribe(path, w)?;
+            let (phrases, words) = transcribe(path, w)?;
+            a.transcript = phrases;
+            a.words = words;
         }
     }
     Ok(a)
@@ -97,8 +99,9 @@ impl WhisperConfig {
     }
 }
 
-/// Транскрипт сегментами з таймкодами.
-pub fn transcribe(path: &Path, cfg: &WhisperConfig) -> Result<Vec<Word>> {
+/// Транскрипт: (фрази, окремі слова) з таймкодами. Whisper запускається з пословними
+/// таймкодами (`-ml 1 -sow`), фрази збираються зі слів.
+pub fn transcribe(path: &Path, cfg: &WhisperConfig) -> Result<(Vec<Word>, Vec<Word>)> {
     let dir = std::env::temp_dir().join(format!("er-whisper-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     let wav = dir.join("audio.wav");
@@ -115,7 +118,7 @@ pub fn transcribe(path: &Path, cfg: &WhisperConfig) -> Result<Vec<Word>> {
     let st = command(cfg.bin.clone())
         .arg("-m")
         .arg(&cfg.model)
-        .args(["-l", &cfg.language, "-oj", "-of"])
+        .args(["-l", &cfg.language, "-ml", "1", "-sow", "-oj", "-of"])
         .arg(&base)
         .arg("-f")
         .arg(&wav)
@@ -124,9 +127,41 @@ pub fn transcribe(path: &Path, cfg: &WhisperConfig) -> Result<Vec<Word>> {
     if !st.status.success() {
         bail!("whisper: {}", String::from_utf8_lossy(&st.stderr).trim());
     }
-    let json = std::fs::read_to_string(base.with_extension("json"))?;
+    let json = String::from_utf8_lossy(&std::fs::read(base.with_extension("json"))?).into_owned();
     let _ = std::fs::remove_dir_all(&dir);
-    parse_whisper_json(&json)
+    let words = parse_whisper_json(&json)?;
+    Ok((group_phrases(&words), words))
+}
+
+/// Зібрати слова у фрази: межа — кінець речення (.?!…), пауза понад 0.7 с або 14 слів.
+pub fn group_phrases(words: &[Word]) -> Vec<Word> {
+    let mut out: Vec<Word> = vec![];
+    let mut cur: Option<(Word, usize)> = None;
+    for w in words {
+        let mut added = false;
+        if let Some((c, n)) = cur.as_mut() {
+            if w.start - c.end > Time::from_secs(0.7) || *n >= 14 {
+                out.push(cur.take().unwrap().0);
+            } else {
+                c.text = format!("{} {}", c.text, w.text.trim());
+                c.end = w.end;
+                *n += 1;
+                added = true;
+            }
+        }
+        if !added {
+            cur = Some((Word { start: w.start, end: w.end, text: w.text.trim().to_string() }, 1));
+        }
+        if let Some((c, _)) = &cur {
+            if c.text.ends_with(['.', '?', '!', '…']) {
+                out.push(cur.take().unwrap().0);
+            }
+        }
+    }
+    if let Some((c, _)) = cur {
+        out.push(c);
+    }
+    out
 }
 
 pub fn parse_whisper_json(s: &str) -> Result<Vec<Word>> {
@@ -161,6 +196,10 @@ mod tests {
         let w = parse_whisper_json(r#"{"transcription":[{"offsets":{"from":0,"to":1500},"text":" Привіт"}]}"#).unwrap();
         assert_eq!(w[0].text, "Привіт");
         assert_eq!(w[0].end, Time::from_secs(1.5));
+        let ws = |s: f64, e: f64, t: &str| Word { start: Time::from_secs(s), end: Time::from_secs(e), text: t.into() };
+        let ph = group_phrases(&[ws(0.0, 0.4, " Привіт"), ws(0.4, 0.9, " всім."), ws(1.0, 1.3, " Це"), ws(1.3, 1.6, " тест"), ws(3.0, 3.5, " Далі")]);
+        assert_eq!(ph.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), vec!["Привіт всім.", "Це тест", "Далі"]);
+        assert_eq!(ph[1].end, Time::from_secs(1.6));
     }
 }
 

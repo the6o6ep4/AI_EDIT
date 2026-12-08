@@ -8,6 +8,7 @@ pub mod grade;
 pub mod keys;
 pub mod model;
 pub mod srt;
+pub mod textedit;
 pub mod time;
 
 pub use audio::{AudioFx, Compressor, Eq, MasterAudio};

@@ -8,6 +8,7 @@ pub mod analyze;
 pub mod export;
 pub mod filters;
 pub mod frames;
+pub mod inspect;
 pub mod probe;
 
 use std::path::PathBuf;

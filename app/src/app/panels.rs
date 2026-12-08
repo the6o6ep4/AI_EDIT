@@ -297,6 +297,7 @@ impl EditRoomApp {
                         }
                     }
                 });
+                ui.menu_button("Інструменти", |ui| self.tools_menu(ui));
             }
 
             ui.add_space(8.0);

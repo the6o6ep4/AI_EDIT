@@ -359,3 +359,44 @@ fn compositing_render() {
     assert!(srt.starts_with("1\n00:00:00,000 --> 00:00:02,000\nНижня третина"), "{srt}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn inspect_and_render_check() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("er-insp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = make_sample(&dir); // 6 с, тиша 2–4 с
+    let d = inspect::probe_details(&src).unwrap();
+    assert_eq!(d["video"][0]["codec"], "h264");
+    assert_eq!(d["video"][0]["fps"], 30.0);
+    assert_eq!(d["audio"][0]["codec"], "aac");
+    let l = inspect::loudness(&src, None).unwrap();
+    assert!(l.integrated < -5.0 && l.integrated > -40.0, "{l:?}");
+
+    // Об'єкт праворуч: білий квадрат на сірому тлі.
+    let obj = dir.join("obj.mp4");
+    assert!(std::process::Command::new(ffmpeg_bin())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=gray:s=640x360:d=2:r=25", "-vf", "drawbox=x=480:y=150:w=60:h=60:c=white:t=fill", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        .arg(&obj)
+        .status()
+        .unwrap()
+        .success());
+    let (cx, cy) = inspect::subject_center(&obj, Time::ZERO, Time::from_secs(2.0), 6).unwrap();
+    assert!(cx > 0.7 && cx < 0.9, "{cx}");
+    assert!((cy - 0.5).abs() < 0.15, "{cy}");
+
+    // Перевірка рендера: дірка 1 с на початку (чорне), тиша посередині джерела.
+    let u = EditOrigin::User;
+    let mut e = Editor::new(Project::new("chk"));
+    e.project.settings = Settings { width: 320, height: 240, fps_num: 30, fps_den: 1 };
+    let m = e.apply(Command::ImportMedia { asset: probe::probe(&src).unwrap() }, u).unwrap()[0].clone();
+    let v = e.project.tracks[0].id.clone();
+    e.apply(Command::AddClip { track: v, asset: m, source_in: Time::ZERO, source_out: Time::from_secs(6.0), start: Some(Time::from_secs(1.0)) }, u).unwrap();
+    let rc = inspect::render_check(&e.project).unwrap();
+    assert!(rc.black.iter().any(|(a, b)| *a < 0.1 && (b - 1.0).abs() < 0.2), "{rc:?}");
+    assert!(rc.silence.iter().any(|(a, b)| (a - 3.0).abs() < 0.4 && (b - 5.0).abs() < 0.4), "{rc:?}");
+    assert!(rc.loudness.is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
