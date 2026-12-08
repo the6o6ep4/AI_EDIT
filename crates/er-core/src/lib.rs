@@ -2,13 +2,16 @@
 
 pub mod audio;
 pub mod command;
+pub mod compose;
 pub mod editor;
 pub mod grade;
 pub mod keys;
 pub mod model;
+pub mod srt;
 pub mod time;
 
 pub use audio::{AudioFx, Compressor, Eq, MasterAudio};
+pub use compose::{BlendMode, ChromaKey, StabAnalysis, Stabilize, TextAlign, TextAnim};
 pub use command::{Command, EditError};
 pub use editor::{Editor, LogEntry};
 pub use grade::{Curves, Grade, Qualifier, Secondary, Wheel, Window, WindowShape, GRADE_PRESETS};

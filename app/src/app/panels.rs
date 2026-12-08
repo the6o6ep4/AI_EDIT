@@ -15,7 +15,9 @@ fn text_presets() -> Vec<(&'static str, &'static str, TextStyle)> {
         ("Субтитри", "Внизу, з обведенням", TextStyle { size: 52.0, y: 0.84, ..base.clone() }),
         ("Плашка", "Текст на темному тлі", TextStyle { size: 46.0, y: 0.82, outline: false, background: true, ..base.clone() }),
         ("Акцент", "Жовтий, крупний", TextStyle { size: 90.0, color: [255, 214, 10, 255], y: 0.5, ..base.clone() }),
-        ("Нижня третина", "Ім'я або підпис", TextStyle { size: 40.0, y: 0.9, outline: false, background: true, ..base }),
+        ("Нижня третина", "Ім'я зліва, виїжджає збоку", TextStyle { size: 40.0, y: 0.82, outline: false, background: true, align: TextAlign::Left, anim: TextAnim::Slide, ..base.clone() }),
+        ("Нижня третина справа", "Підпис справа, з появою", TextStyle { size: 36.0, y: 0.82, outline: false, background: true, align: TextAlign::Right, anim: TextAnim::Fade, ..base.clone() }),
+        ("Титр з підйомом", "Великий, піднімається знизу", TextStyle { size: 96.0, y: 0.5, anim: TextAnim::Rise, ..base }),
     ]
 }
 
@@ -263,6 +265,15 @@ impl EditRoomApp {
                         self.show_export = true;
                         ui.close();
                     }
+                    ui.separator();
+                    if ui.button(format!("{}  Імпорт субтитрів SRT…", icon::CLOSED_CAPTIONING)).clicked() {
+                        self.import_srt();
+                        ui.close();
+                    }
+                    if ui.button(format!("{}  Експорт субтитрів SRT…", icon::CLOSED_CAPTIONING)).on_hover_text("Вибрана текстова доріжка або всі видимі").clicked() {
+                        self.export_srt();
+                        ui.close();
+                    }
                 });
                 ui.menu_button("Правка", |ui| {
                     if ui.button("Розрізати під плейхедом    S").clicked() {
@@ -459,7 +470,7 @@ impl EditRoomApp {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
             if resp.clicked() {
-                let text = if name == "Нижня третина" { "Ім'я Прізвище".to_string() } else { name.to_string() };
+                let text = if name.starts_with("Нижня третина") { "Ім'я Прізвище\nПосада".to_string() } else { name.to_string() };
                 self.add_text(&text, style, 3.0);
             }
             ui.add_space(4.0);
@@ -697,6 +708,12 @@ impl EditRoomApp {
                 }
                 if is_video {
                     ui.add_space(6.0);
+                    section(ui, "КОМПОЗИТИНГ", |ui| {
+                        self.compose_section(ui, &c, &mut cmds, &mut live);
+                    });
+                }
+                if is_video {
+                    ui.add_space(6.0);
                     section(ui, "ТРАНСФОРМАЦІЯ І АНІМАЦІЯ", |ui| {
                         self.anim_section(ui, &c, local, inside, true, &mut anim, &mut cmds);
                     });
@@ -820,6 +837,26 @@ impl EditRoomApp {
                         changed |= ui.checkbox(&mut s.outline, "Обведення").changed();
                         changed |= ui.checkbox(&mut s.background, "Плашка").changed();
                         changed |= ui.checkbox(&mut s.highlight_words, "Підсвітка слів").changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_sized([86.0, 20.0], egui::Label::new(RichText::new("Вирівнювання").color(theme::TEXT_DIM)));
+                        for (a, g, tip) in [(TextAlign::Left, icon::TEXT_ALIGN_LEFT, "Зліва"), (TextAlign::Center, icon::TEXT_ALIGN_CENTER, "По центру"), (TextAlign::Right, icon::TEXT_ALIGN_RIGHT, "Справа")] {
+                            if toggle_icon(ui, s.align == a, g, tip).clicked() && s.align != a {
+                                s.align = a;
+                                changed = true;
+                            }
+                        }
+                    });
+                    if s.align != TextAlign::Center {
+                        changed |= slider_row(ui, "Відступ", &mut s.margin, 0.0..=0.4, "").on_hover_text("Відстань від краю кадру").changed();
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add_sized([86.0, 20.0], egui::Label::new(RichText::new("Поява").color(theme::TEXT_DIM)));
+                        egui::ComboBox::from_id_salt("text-anim").selected_text(s.anim.label()).show_ui(ui, |ui| {
+                            for a in TextAnim::ALL {
+                                changed |= ui.selectable_value(&mut s.anim, a, a.label()).changed();
+                            }
+                        });
                     });
                     if changed {
                         live.push((Command::EditText { clip: id.clone(), text: None, style: Some(s) }, format!("style:{id}")));
@@ -1162,7 +1199,7 @@ impl EditRoomApp {
             painter.add(egui::Shape::closed_line(pts, Stroke::new(1.5, theme::ACCENT.gamma_multiply(0.9))));
         }
         // Піпетка: клік по кадру бере колір для кваліфікатора.
-        if let Some(clip) = self.color_pick.clone() {
+        if let Some((clip, target)) = self.color_pick.clone() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
             if let (true, Some(pos), Some(f)) = (block_resp.clicked(), block_resp.interact_pointer_pos(), self.preview.last_frame.as_ref()) {
                 if img.contains(pos) {
@@ -1170,11 +1207,20 @@ impl EditRoomApp {
                     let y = (((pos.y - img.top()) / img.height()) * f.height as f32) as usize;
                     let i = (y.min(f.height as usize - 1) * f.width as usize + x.min(f.width as usize - 1)) * 4;
                     let rgb = [f.rgba[i], f.rgba[i + 1], f.rgba[i + 2]];
-                    if let Some(mut g) = sel_grade.clone().filter(|_| self.selected.as_deref() == Some(clip.as_str())) {
-                        if let Some(q) = g.secondary.as_mut().and_then(|s| s.qualifier.as_mut()) {
-                            q.color = rgb;
-                            self.apply(Command::SetGrade { clip: clip.clone(), grade: g });
+                    let cur = self.editor.lock().unwrap().project.clip(&clip).cloned();
+                    match (target, cur) {
+                        (PickTarget::Qualifier, Some(c)) => {
+                            let mut g = c.grade.clone();
+                            if let Some(q) = g.secondary.as_mut().and_then(|s| s.qualifier.as_mut()) {
+                                q.color = rgb;
+                                self.apply(Command::SetGrade { clip: clip.clone(), grade: g });
+                            }
                         }
+                        (PickTarget::Chroma, Some(c)) => {
+                            let key = ChromaKey { color: rgb, ..c.chroma.unwrap_or_default() };
+                            self.apply(Command::SetChromaKey { clip: clip.clone(), key: Some(key) });
+                        }
+                        _ => {}
                     }
                     self.color_pick = None;
                 }
@@ -1341,6 +1387,9 @@ impl EditRoomApp {
                 }
                 timeline::Action::Trim { clip, start, end } => {
                     self.apply(Command::TrimClip { clip, start, end });
+                }
+                timeline::Action::TrackBlend { track, mode } => {
+                    self.apply(Command::SetTrackBlend { track, mode });
                 }
                 timeline::Action::TrackState { track, muted, hidden, locked } => {
                     self.apply(Command::SetTrackState { track, muted, hidden, locked });

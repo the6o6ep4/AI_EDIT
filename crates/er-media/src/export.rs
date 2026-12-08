@@ -9,7 +9,7 @@
 use crate::filters::{self, secs};
 use crate::{command, ffmpeg_bin};
 use anyhow::{bail, Context, Result};
-use er_core::{Clip, ClipKind, Command, EditOrigin, Editor, Param, Project, Time, TrackKind, TransitionKind};
+use er_core::{BlendMode, Clip, ClipKind, TextAlign, TextAnim, Command, EditOrigin, Editor, Param, Project, Time, TrackKind, TransitionKind};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -188,13 +188,28 @@ fn video_graph(p: &Project, s: &Spec, total: Time, inputs: &mut Inputs, g: &mut 
                 segs.push(gap(c.start - cursor, l, g));
             }
             let len = c.source_len();
-            let i = inputs.clip(&c.id, &a.path, source_in, len);
+            // Стабілізація: точна (аналіз vidstab покриває кліп) або швидка (deshake).
+            let (from, off, stab) = match &c.stabilize {
+                Some(st) => {
+                    let smooth = 5.0 + st.strength * 45.0;
+                    match st.analysis.as_ref().filter(|a| Path::new(&a.trf).exists() && source_in >= a.start && source_in + len <= a.start + a.len + Time::from_secs(0.05)) {
+                        Some(a) => (a.start, source_in - a.start, format!("vidstabtransform=input='{}':smoothing={smooth:.0}:optzoom=1:interpol=bilinear,", filter_path(Path::new(&a.trf)))),
+                        None => {
+                            let r = 16 * (1 + (st.strength * 3.0).round() as u32);
+                            (source_in, Time::ZERO, format!("deshake=rx={r}:ry={r}:edge=mirror,"))
+                        }
+                    }
+                }
+                None => (source_in, Time::ZERO, String::new()),
+            };
+            let key = if stab.is_empty() { c.id.clone() } else { format!("{}#stab", c.id) };
+            let i = inputs.clip(&key, &a.path, from, len + off);
             let pts = if c.speed_curve.is_empty() {
                 format!("(PTS-STARTPTS)/{:.5}", c.speed)
             } else {
                 format!("'({})/TB'", filters::speed_curve_pts(c, "(T-STARTT)"))
             };
-            let mut chain = format!("[{i}:v]trim=end={},setpts={pts},{}", secs(len), filters::clip_look(&c.framing, &c.effects, &c.grade, w, h, &fps, &format!("q{tn}_{}_", segs.len())));
+            let mut chain = format!("[{i}:v]{stab}trim=start={}:end={},setpts={pts},{}", secs(off), secs(off + len), filters::clip_look(c, w, h, &fps, &format!("q{tn}_{}_", segs.len())));
             chain += ",format=yuva420p";
             if c.has_transform() {
                 let l = format!("tf{tn}_{}", segs.len());
@@ -252,7 +267,19 @@ fn video_graph(p: &Project, s: &Spec, total: Time, inputs: &mut Inputs, g: &mut 
             acc_len = acc_len + seg.dur;
         }
         let out = format!("L{tn}");
-        g.push(format!("[{base}][{acc}]overlay=format=auto:eof_action=pass,format=yuv420p[{out}]"));
+        if t.blend == BlendMode::Normal {
+            g.push(format!("[{base}][{acc}]overlay=format=auto:eof_action=pass,format=yuv420p[{out}]"));
+        } else {
+            // Режим накладання в RGB, результат — лише там, де доріжка непрозора.
+            g.push(format!("[{base}]split=2[bb{tn}][bo{tn}]"));
+            g.push(format!("[{acc}]split=2[ta{tn}][tm{tn}]"));
+            g.push(format!("[bb{tn}]format=gbrp[bg{tn}]"));
+            g.push(format!("[ta{tn}]format=gbrp[tg{tn}]"));
+            g.push(format!("[bg{tn}][tg{tn}]blend=all_mode={}:shortest=1,format=yuv420p[bl{tn}]", t.blend.ffmpeg()));
+            g.push(format!("[tm{tn}]alphaextract[am{tn}]"));
+            g.push(format!("[bl{tn}][am{tn}]alphamerge[ba{tn}]"));
+            g.push(format!("[bo{tn}][ba{tn}]overlay=format=auto:eof_action=pass,format=yuv420p[{out}]"));
+        }
         base = out;
     }
 
@@ -271,8 +298,30 @@ fn video_graph(p: &Project, s: &Spec, total: Time, inputs: &mut Inputs, g: &mut 
             if let Some(f) = &font {
                 dt += &format!("fontfile='{}':", filter_path(f));
             }
+            let x0 = match style.align {
+                TextAlign::Left => format!("w*{:.4}", style.margin),
+                TextAlign::Center => "(w-text_w)/2".to_string(),
+                TextAlign::Right => format!("w-text_w-w*{:.4}", style.margin),
+            };
+            // Анімація появи/зникнення: u_in росте 0→1 за 0.35 с від початку, u_out спадає до кінця.
+            let ad = (c.duration.secs() / 3.0).clamp(0.01, 0.35);
+            let u_in = format!("min(1,max(0,(t-{})/{ad:.3}))", secs(c.start));
+            let u_out = format!("min(1,max(0,({}-t)/{ad:.3}))", secs(c.end()));
+            let (mut dx, mut dy, mut fade) = (String::new(), String::new(), String::new());
+            match style.anim {
+                TextAnim::None => {}
+                TextAnim::Fade => fade = format!("*{u_in}*{u_out}"),
+                TextAnim::Slide => {
+                    dx = format!("-(1-{u_in})*(1-{u_in})*0.12*w");
+                    fade = format!("*{u_in}*{u_out}");
+                }
+                TextAnim::Rise => {
+                    dy = format!("+(1-{u_in})*(1-{u_in})*0.06*h");
+                    fade = format!("*{u_in}*{u_out}");
+                }
+            }
             dt += &format!(
-                "textfile='{path}':fontsize={:.0}:fontcolor={}:line_spacing={:.0}:x='(w-text_w)/2+{}*w':y='h*{:.3}-text_h/2+{}*h':enable='between(t,{},{})'",
+                "textfile='{path}':fontsize={:.0}:fontcolor={}:line_spacing={:.0}:x='{x0}+{}*w{dx}':y='h*{:.3}-text_h/2+{}*h{dy}':enable='between(t,{},{})'",
                 style.size * h as f32 / 1080.0,
                 hex(style.color),
                 style.size * h as f32 / 1080.0 * 0.15,
@@ -282,8 +331,8 @@ fn video_graph(p: &Project, s: &Spec, total: Time, inputs: &mut Inputs, g: &mut 
                 secs(c.start),
                 secs(c.end())
             );
-            if c.is_animated(Param::Opacity) || c.opacity < 0.999 {
-                dt += &format!(":alpha='max(0,min(1,{}))'", filters::param_expr(c, Param::Opacity, &local));
+            if c.is_animated(Param::Opacity) || c.opacity < 0.999 || !fade.is_empty() {
+                dt += &format!(":alpha='max(0,min(1,{}{fade}))'", filters::param_expr(c, Param::Opacity, &local));
             }
             if style.outline {
                 dt += &format!(":borderw={:.0}:bordercolor=black", (3.0 * h as f32 / 1080.0).max(1.0));
@@ -610,7 +659,7 @@ mod tests {
         let g = graph(&plan.args);
         assert!(plan.args.windows(2).any(|w| w[0] == "-ss" && w[1] == "2.0000"), "{:?}", plan.args);
         assert!(g.contains("color=c=black:s=1280x720:r=30/1:d=5.0000"), "{g}");
-        assert!(g.contains("trim=end=4.0000,setpts=(PTS-STARTPTS)/2.00000"), "{g}");
+        assert!(g.contains("trim=start=0.0000:end=4.0000,setpts=(PTS-STARTPTS)/2.00000"), "{g}");
         assert!(g.contains("xfade=transition=slideleft:duration=0.5000:offset=3.0000"), "{g}");
         assert!(g.contains("afade=t=out:st=1.0000:d=1.0000"), "{g}");
         assert!(g.contains("atempo=2.0"), "{g}");

@@ -294,3 +294,68 @@ fn audio_mix_ducking_fx() {
     assert!(probe::probe(&out).unwrap().has_audio);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn compositing_render() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("er-comp-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = make_sample(&dir); // 0–3 с червоний, 3–6 синій
+    // Зелений екран з білим квадратом у центрі.
+    let green = dir.join("green.mp4");
+    assert!(std::process::Command::new(ffmpeg_bin())
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i", "color=c=0x00b140:s=320x240:d=3:r=30", "-vf", "drawbox=x=120:y=80:w=80:h=80:c=white:t=fill", "-c:v", "libx264", "-pix_fmt", "yuv420p"])
+        .arg(&green)
+        .status()
+        .unwrap()
+        .success());
+    let u = EditOrigin::User;
+    let t = Time::from_secs;
+    let mut e = Editor::new(Project::new("comp"));
+    e.project.settings = Settings { width: 320, height: 240, fps_num: 30, fps_den: 1 };
+    let ms = e.apply(Command::ImportMedia { asset: probe::probe(&src).unwrap() }, u).unwrap()[0].clone();
+    let mg = e.apply(Command::ImportMedia { asset: probe::probe(&green).unwrap() }, u).unwrap()[0].clone();
+    let v1 = e.project.tracks[0].id.clone();
+    let v2 = e.apply(Command::AddTrack { kind: TrackKind::Video, name: None, index: None }, u).unwrap()[0].clone();
+    let base = e.apply(Command::AddClip { track: v1, asset: ms.clone(), source_in: t(3.2), source_out: t(5.2), start: Some(t(0.0)) }, u).unwrap()[0].clone();
+    let top = e.apply(Command::AddClip { track: v2.clone(), asset: mg, source_in: t(0.0), source_out: t(2.0), start: Some(t(0.0)) }, u).unwrap()[0].clone();
+    let (w, h) = (160usize, 120usize);
+    let px = |f: &Vec<u8>, x: usize, y: usize| f[(y * w + x) * 4..][..3].to_vec();
+
+    // Хромакей: зелене зникає (видно синє тло), білий квадрат лишається.
+    e.apply(Command::SetChromaKey { clip: top.clone(), key: Some(ChromaKey::default()) }, u).unwrap();
+    let f = &render(&e.project, 0.5, 0.05, w, h)[0];
+    assert!(px(f, 10, 10)[2] > 150 && px(f, 10, 10)[1] < 100, "фон став синім: {:?}", px(f, 10, 10));
+    assert!(px(f, 80, 60).iter().all(|v| *v > 200), "квадрат білий: {:?}", px(f, 80, 60));
+
+    // Множення: білий × синій = синій; без ключа зелений × синій ≈ чорний.
+    e.apply(Command::SetChromaKey { clip: top.clone(), key: None }, u).unwrap();
+    e.apply(Command::SetTrackBlend { track: v2.clone(), mode: BlendMode::Multiply }, u).unwrap();
+    let f = &render(&e.project, 0.5, 0.05, w, h)[0];
+    assert!(px(f, 80, 60)[2] > 150 && px(f, 80, 60)[0] < 80, "білий×синій = синій: {:?}", px(f, 80, 60));
+    assert!(px(f, 10, 10).iter().all(|v| *v < 90), "зелений×синій темний: {:?}", px(f, 10, 10));
+
+    e.apply(Command::SetTrackState { track: v2, muted: None, hidden: Some(true), locked: None }, u).unwrap();
+    // Стабілізація: швидка (deshake), потім точна з аналізом vidstab — граф приймається.
+    e.apply(Command::SetStabilize { clip: base.clone(), stabilize: Some(Stabilize::default()) }, u).unwrap();
+    assert_eq!(render(&e.project, 0.5, 0.2, w, h).len(), 6);
+    let trf = dir.join("stab.trf");
+    analyze::stabilize_analyze(&src, t(3.2), t(2.0), &trf).unwrap();
+    let analysis = StabAnalysis { trf: trf.to_string_lossy().to_string(), start: t(3.2), len: t(2.0) };
+    e.apply(Command::SetStabilize { clip: base.clone(), stabilize: Some(Stabilize { strength: 0.5, analysis: Some(analysis) }) }, u).unwrap();
+    let f = &render(&e.project, 1.0, 0.1, w, h)[0];
+    assert!(px(f, 10, 60)[2] > 120, "стабілізоване синє тло: {:?}", px(f, 10, 60));
+
+    // Текст з анімацією і вирівнюванням: граф приймається, на 0 с текст ще прозорий.
+    let tt = e.project.tracks.iter().find(|t| t.kind == TrackKind::Text).unwrap().id.clone();
+    let style = TextStyle { align: TextAlign::Left, anim: TextAnim::Slide, size: 60.0, background: true, ..Default::default() };
+    e.apply(Command::AddText { track: tt, start: t(0.0), duration: t(2.0), text: "Нижня третина".into(), style: Some(style) }, u).unwrap();
+    assert_eq!(render(&e.project, 0.0, 0.5, w, h).len(), 15);
+
+    // SRT.
+    let srt = er_core::srt::to_srt(&e.project, None);
+    assert!(srt.starts_with("1\n00:00:00,000 --> 00:00:02,000\nНижня третина"), "{srt}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

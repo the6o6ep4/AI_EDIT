@@ -2,6 +2,7 @@
 //! гарячі клавіші та інструменти агента викликають ті самі команди.
 
 use crate::audio::{AudioFx, MasterAudio};
+use crate::compose::{BlendMode, ChromaKey, Stabilize};
 use crate::grade::Grade;
 use crate::keys::{self, Ease, Key, Keyframes, Param, SpeedPoint, Transform};
 use crate::model::*;
@@ -120,6 +121,12 @@ pub enum Command {
     /// Звукові ефекти кліпа (повністю замінюють попередні).
     SetAudioFx { clip: String, fx: AudioFx },
     SetMaster { master: MasterAudio },
+    /// Хромакей кліпа (`None` — вимкнути).
+    SetChromaKey { clip: String, key: Option<ChromaKey> },
+    /// Стабілізація кліпа (`None` — вимкнути).
+    SetStabilize { clip: String, stabilize: Option<Stabilize> },
+    /// Режим накладання відеодоріжки.
+    SetTrackBlend { track: String, mode: BlendMode },
     /// Кольорокорекція кліпа (повністю замінює попередню).
     SetGrade { clip: String, grade: Grade },
     /// Копія кліпа одразу після нього (або в кінці доріжки, якщо місця немає).
@@ -178,6 +185,9 @@ impl Command {
             SetTrackMix { track, .. } => format!("Мікшер {track}"),
             SetAudioFx { clip, .. } => format!("Звукові ефекти {clip}"),
             SetMaster { .. } => "Майстер-звук".to_string(),
+            SetChromaKey { clip, key } => format!("Хромакей {clip}: {}", if key.is_some() { "увімкнено" } else { "вимкнено" }),
+            SetStabilize { clip, stabilize } => format!("Стабілізація {clip}: {}", if stabilize.is_some() { "увімкнено" } else { "вимкнено" }),
+            SetTrackBlend { track, mode } => format!("Накладання {track}: {}", mode.label()),
             SetKey { clip, param, at, value, .. } => format!("Ключ «{}» = {value:.2} на {at} у {clip}", param.label()),
             RemoveKey { clip, param, at } => format!("Прибрано ключ «{}» на {at} у {clip}", param.label()),
             ClearKeys { clip, param } => match param {
@@ -435,6 +445,8 @@ impl Command {
                     speed_curve: vec![],
                     grade: Grade::default(),
                     audio_fx: AudioFx::default(),
+                    chroma: None,
+                    stabilize: None,
                 };
                 let t = p.track_mut(track).unwrap();
                 t.clips.push(clip);
@@ -470,6 +482,8 @@ impl Command {
                     speed_curve: vec![],
                     grade: Grade::default(),
                     audio_fx: AudioFx::default(),
+                    chroma: None,
+                    stabilize: None,
                 };
                 let t = p.track_mut(track).unwrap();
                 t.clips.push(clip);
@@ -690,6 +704,35 @@ impl Command {
                 c.audio_fx = fx.clamped();
                 c.origin = origin;
                 vec![clip.clone()]
+            }
+            SetChromaKey { clip, key } => {
+                let c = editable(p, clip)?;
+                if !matches!(c.kind, ClipKind::Media { .. }) {
+                    return Err(EditError::Invalid("хромакей лише для відео".into()));
+                }
+                c.chroma = key.map(|k| k.clamped());
+                c.origin = origin;
+                vec![clip.clone()]
+            }
+            SetStabilize { clip, stabilize } => {
+                let c = editable(p, clip)?;
+                if !matches!(c.kind, ClipKind::Media { .. }) {
+                    return Err(EditError::Invalid("стабілізація лише для відео".into()));
+                }
+                c.stabilize = stabilize.clone().map(|mut s| {
+                    s.strength = s.strength.clamp(0.0, 1.0);
+                    s
+                });
+                c.origin = origin;
+                vec![clip.clone()]
+            }
+            SetTrackBlend { track, mode } => {
+                let t = p.track_mut(track).ok_or_else(|| nf(track))?;
+                if t.kind != TrackKind::Video {
+                    return Err(EditError::Invalid("режим накладання лише для відеодоріжок".into()));
+                }
+                t.blend = *mode;
+                vec![track.clone()]
             }
             SetMaster { master } => {
                 let mut m = *master;

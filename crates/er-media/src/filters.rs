@@ -137,9 +137,17 @@ fn escape_path(p: &str) -> String {
 /// Ланцюжок для відеокадрів кліпа (без trim/setpts): кадрування + ефекти + кольорокорекція.
 /// Кольорові ефекти — на кадрі джерела, потім кадрування (з прозорими полями), колір, наїзд.
 /// `uid` — унікальний префікс міток для вторинної корекції.
-pub fn clip_look(framing_: &Framing, effects: &[Effect], grade: &Grade, w: u32, h: u32, fps: &str, uid: &str) -> String {
-    let mut parts: Vec<String> = effects.iter().filter(|e| !matches!(e, Effect::Zoom { .. })).map(|e| effect(e, w, h)).collect();
-    parts.push(framing(framing_, w, h) + &grade_primary(grade) + &grade_secondary(grade, w, h, fps, uid));
+pub fn clip_look(c: &Clip, w: u32, h: u32, fps: &str, uid: &str) -> String {
+    let (effects, grade) = (&c.effects, &c.grade);
+    let mut parts: Vec<String> = vec![];
+    if let Some(k) = c.chroma {
+        parts.push(format!("format=yuva420p,chromakey=color=0x{:02x}{:02x}{:02x}:similarity={:.3}:blend={:.3}", k.color[0], k.color[1], k.color[2], k.similarity, k.blend));
+        if k.despill {
+            parts.push(format!("format=gbrap,despill=type={}:mix=0.5:expand=0,format=yuva420p", if k.is_blue() { "blue" } else { "green" }));
+        }
+    }
+    parts.extend(effects.iter().filter(|e| !matches!(e, Effect::Zoom { .. })).map(|e| effect(e, w, h)));
+    parts.push(framing(&c.framing, w, h) + &grade_primary(grade) + &grade_secondary(grade, w, h, fps, uid));
     parts.extend(effects.iter().filter(|e| matches!(e, Effect::Zoom { .. })).map(|e| effect(e, w, h)));
     parts.join(",")
 }

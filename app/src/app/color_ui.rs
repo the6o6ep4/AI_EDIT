@@ -286,9 +286,9 @@ impl EditRoomApp {
                             q.color = [col.r(), col.g(), col.b()];
                             changed = true;
                         }
-                        let picking = self.color_pick.as_deref() == Some(c.id.as_str());
+                        let picking = self.color_pick.as_ref() == Some(&(c.id.clone(), PickTarget::Qualifier));
                         if crate::theme::toggle_icon(ui, picking, icon::EYEDROPPER, "Піпетка: клікни по кадру в прев'ю").clicked() {
-                            self.color_pick = if picking { None } else { Some(c.id.clone()) };
+                            self.color_pick = if picking { None } else { Some((c.id.clone(), PickTarget::Qualifier)) };
                         }
                     }
                 });

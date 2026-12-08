@@ -4,7 +4,7 @@
 use crate::media_cache::{MediaCache, WAVE_PER_SEC};
 use crate::theme::{self, icon};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, Vec2};
-use er_core::{Clip, ClipKind, EditOrigin, Project, Time, TrackKind};
+use er_core::{BlendMode, Clip, ClipKind, EditOrigin, Project, Time, TrackKind};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -179,6 +179,10 @@ pub enum Action {
     },
     RemoveTrack(String),
     AddTrack(TrackKind),
+    TrackBlend {
+        track: String,
+        mode: BlendMode,
+    },
 }
 
 fn row_h(kind: TrackKind) -> f32 {
@@ -364,6 +368,16 @@ impl TimelineState {
                 if ui.button(format!("{g}  {l}")).clicked() {
                     actions.push(Action::TrackState { track: tr.id.clone(), muted: None, hidden: None, locked: Some(!tr.locked) });
                     ui.close();
+                }
+                if tr.kind == TrackKind::Video {
+                    ui.menu_button(format!("{}  Накладання: {}", icon::STACK, tr.blend.label()), |ui| {
+                        for m in BlendMode::ALL {
+                            if ui.selectable_label(tr.blend == m, m.label()).clicked() {
+                                actions.push(Action::TrackBlend { track: tr.id.clone(), mode: m });
+                                ui.close();
+                            }
+                        }
+                    });
                 }
                 ui.separator();
                 for (kind, g, l) in

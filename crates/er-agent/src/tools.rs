@@ -400,6 +400,70 @@ pub struct MasterArg {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct ChromaArg {
+    pub clip_id: String,
+    /// false — вимкнути хромакей.
+    pub enabled: Option<bool>,
+    /// Колір фону: "green", "blue" або hex "#00b140".
+    pub color: Option<String>,
+    /// 0.01–0.6: наскільки широкий діапазон відтінків фону прибирати (типово 0.18).
+    pub similarity: Option<f32>,
+    /// 0–0.5: м'якість краю (типово 0.06).
+    pub softness: Option<f32>,
+    /// Прибрати кольоровий відсвіт фону на краях (типово так).
+    pub despill: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendArg {
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    SoftLight,
+    Add,
+    Lighten,
+    Darken,
+    Difference,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct BlendModeArg {
+    /// Відеодоріжка, яка накладається на нижні шари.
+    pub track_id: String,
+    pub mode: BlendArg,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct StabilizeArg {
+    pub clip_id: String,
+    /// false — вимкнути стабілізацію.
+    pub enabled: Option<bool>,
+    /// 0–1: сила згладжування (типово 0.5).
+    pub strength: Option<f32>,
+    /// Точна двопрохідна стабілізація з аналізом руху (довше, але якісніше). Типово так.
+    pub accurate: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ExportSubsArg {
+    /// Текстова доріжка; якщо не задано — усі видимі текстові доріжки.
+    pub track_id: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ImportSubsArg {
+    /// Шлях до файлу .srt на комп'ютері користувача.
+    pub path: Option<String>,
+    /// Або вміст SRT текстом.
+    pub srt: Option<String>,
+    /// Зсув усіх субтитрів на таймлайні, секунди.
+    pub offset_sec: Option<f64>,
+    pub position: Option<Position>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct ClipArg {
     pub clip_id: String,
 }
@@ -467,6 +531,32 @@ pub struct AddText {
     pub background: Option<bool>,
     /// Текстова доріжка; якщо не задано — перша.
     pub track_id: Option<String>,
+    /// Вирівнювання: left/center/right (для нижньої третини — left).
+    pub align: Option<AlignArg>,
+    /// Анімація появи і зникнення.
+    pub animation: Option<TextAnimArg>,
+    /// Колір тексту hex, напр. "#ffd60a".
+    pub color: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum AlignArg {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum TextAnimArg {
+    None,
+    /// Плавна поява/зникнення.
+    Fade,
+    /// Виїзд збоку.
+    Slide,
+    /// Підйом знизу.
+    Rise,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -578,6 +668,11 @@ pub fn definitions() -> Vec<Value> {
         tool::<TrackMixArg>("set_track_mix", "Мікшер доріжки: гучність у дБ, панорама, соло, автоприглушення музики під голос (ducking)."),
         tool::<AudioFxArg>("set_audio_effects", "Звукові ефекти кліпа: пресет clean_voice для мови або вручну шумозаглушення, еквалайзер, компресор."),
         tool::<MasterArg>("set_master_audio", "Майстер-звук: нормалізація гучності експорту (LUFS) і обмежувач піків."),
+        tool::<ChromaArg>("chroma_key", "Хромакей: прибрати зелений/синій фон кліпа, щоб під ним було видно нижню доріжку."),
+        tool::<BlendModeArg>("set_blend_mode", "Режим накладання відеодоріжки на нижні шари (множення, екран, перекриття тощо)."),
+        tool::<StabilizeArg>("stabilize", "Стабілізація тремтячого відео. accurate=true робить аналіз руху (кілька секунд на хвилину відео)."),
+        tool::<ExportSubsArg>("export_subtitles", "Повернути текстові кліпи як субтитри SRT (людина збереже через меню Файл)."),
+        tool::<ImportSubsArg>("import_subtitles", "Імпортувати субтитри SRT на нову текстову доріжку «Субтитри»."),
         tool::<ClipArg>("duplicate_clip", "Зробити копію кліпа одразу після нього (або в кінці доріжки)."),
         tool::<AddTransition>("add_transition", "Поставити перехід на початку кліпа (kind=none прибирає перехід)."),
         tool::<ApplyEffect>("apply_effect", "Додати ефект до кліпа або прибрати всі (clear_all)."),
@@ -979,6 +1074,112 @@ async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, Too
             }
             edit(ctx, Command::SetMaster { master: m })
         }
+        "chroma_key" => {
+            let a: ChromaArg = parse(input)?;
+            let cur = ctx.editor.lock().unwrap().project.clip(&a.clip_id).map(|c| c.chroma).ok_or_else(|| ToolResult::error(format!("немає кліпа {}", a.clip_id)))?;
+            if a.enabled == Some(false) {
+                return edit(ctx, Command::SetChromaKey { clip: a.clip_id, key: None });
+            }
+            let mut k = cur.unwrap_or_default();
+            if let Some(c) = a.color.as_deref() {
+                k.color = match c.to_lowercase().as_str() {
+                    "green" | "зелений" => [0, 177, 64],
+                    "blue" | "синій" => [0, 71, 187],
+                    hex => parse_hex(hex).ok_or_else(|| ToolResult::error("color: green, blue або #rrggbb"))?,
+                };
+            }
+            if let Some(v) = a.similarity {
+                k.similarity = v;
+            }
+            if let Some(v) = a.softness {
+                k.blend = v;
+            }
+            if let Some(v) = a.despill {
+                k.despill = v;
+            }
+            edit(ctx, Command::SetChromaKey { clip: a.clip_id, key: Some(k.clamped()) })
+        }
+        "set_blend_mode" => {
+            let a: BlendModeArg = parse(input)?;
+            let mode = match a.mode {
+                BlendArg::Normal => BlendMode::Normal,
+                BlendArg::Multiply => BlendMode::Multiply,
+                BlendArg::Screen => BlendMode::Screen,
+                BlendArg::Overlay => BlendMode::Overlay,
+                BlendArg::SoftLight => BlendMode::SoftLight,
+                BlendArg::Add => BlendMode::Add,
+                BlendArg::Lighten => BlendMode::Lighten,
+                BlendArg::Darken => BlendMode::Darken,
+                BlendArg::Difference => BlendMode::Difference,
+            };
+            edit(ctx, Command::SetTrackBlend { track: a.track_id, mode })
+        }
+        "stabilize" => {
+            let a: StabilizeArg = parse(input)?;
+            if a.enabled == Some(false) {
+                return edit(ctx, Command::SetStabilize { clip: a.clip_id, stabilize: None });
+            }
+            let (cur, src) = {
+                let ed = ctx.editor.lock().unwrap();
+                let c = ed.project.clip(&a.clip_id).ok_or_else(|| ToolResult::error(format!("немає кліпа {}", a.clip_id)))?;
+                let ClipKind::Media { asset, source_in } = &c.kind else {
+                    return Err(ToolResult::error("стабілізація лише для відеокліпів"));
+                };
+                let path = ed.project.asset(asset).map(|x| x.path.clone()).unwrap_or_default();
+                (c.stabilize.clone(), (PathBuf::from(path), *source_in, c.source_len()))
+            };
+            let mut st = cur.unwrap_or_default();
+            if let Some(v) = a.strength {
+                st.strength = v.clamp(0.0, 1.0);
+            }
+            if a.accurate.unwrap_or(true) {
+                let (path, start, len) = src;
+                let dir = std::env::temp_dir().join("edit-room-stab");
+                let trf = dir.join(format!("{}-{}-{}.trf", a.clip_id, start.0, len.0));
+                let trf2 = trf.clone();
+                let r = tokio::task::spawn_blocking(move || {
+                    std::fs::create_dir_all(&dir)?;
+                    er_media::analyze::stabilize_analyze(&path, start, len, &trf2)
+                })
+                .await
+                .map_err(|e| ToolResult::error(e.to_string()))?;
+                match r {
+                    Ok(()) => st.analysis = Some(StabAnalysis { trf: trf.to_string_lossy().into_owned(), start, len }),
+                    Err(e) => return Err(ToolResult::error(format!("аналіз руху не вдався: {e:#}; можна accurate=false"))),
+                }
+            }
+            edit(ctx, Command::SetStabilize { clip: a.clip_id, stabilize: Some(st) })
+        }
+        "export_subtitles" => {
+            let a: ExportSubsArg = parse(input)?;
+            let srt = er_core::srt::to_srt(&ctx.editor.lock().unwrap().project, a.track_id.as_deref());
+            if srt.trim().is_empty() {
+                return Err(ToolResult::error("немає текстових кліпів"));
+            }
+            let n = srt.matches(" --> ").count();
+            Ok(ToolResult::text(format!("Субтитри SRT: {n}"), srt))
+        }
+        "import_subtitles" => {
+            let a: ImportSubsArg = parse(input)?;
+            let text = match (a.srt, a.path) {
+                (Some(s), _) => s,
+                (None, Some(p)) => std::fs::read_to_string(&p).map_err(|e| ToolResult::error(format!("не вдалося прочитати {p}: {e}")))?,
+                (None, None) => return Err(ToolResult::error("потрібен path або srt")),
+            };
+            let off = t(a.offset_sec.unwrap_or(0.0));
+            let items: Vec<_> = er_core::srt::parse_srt(&text).into_iter().map(|(s, e, x)| ((s + off).max(Time::ZERO), (e + off).max(Time::ZERO), x)).collect();
+            if items.is_empty() {
+                return Err(ToolResult::error("у SRT немає субтитрів"));
+            }
+            let track = {
+                let mut ed = ctx.editor.lock().unwrap();
+                ed.apply(Command::AddTrack { kind: TrackKind::Text, name: Some("Субтитри".into()), index: None }, ctx.origin).map_err(|e| ToolResult::error(e.to_string()))?.remove(0)
+            };
+            let style = TextStyle { size: 46.0, y: pos_y(a.position.unwrap_or(Position::Bottom)), background: true, outline: false, ..Default::default() };
+            let cmds = er_core::srt::subtitle_commands(&track, &items, &style);
+            let n = cmds.len();
+            edit_many(ctx, cmds, format!("Імпортовано {n} субтитрів на доріжку {track}"))
+        }
         "duplicate_clip" => {
             let a: ClipArg = parse(input)?;
             edit(ctx, Command::DuplicateClip { clip: a.clip_id })
@@ -1026,6 +1227,21 @@ async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, Too
                 size: a.size.unwrap_or(48.0).clamp(12.0, 200.0),
                 background: a.background.unwrap_or(false),
                 y: pos_y(a.position.unwrap_or(Position::Bottom)),
+                align: match a.align {
+                    Some(AlignArg::Left) => TextAlign::Left,
+                    Some(AlignArg::Right) => TextAlign::Right,
+                    _ => TextAlign::Center,
+                },
+                anim: match a.animation {
+                    Some(TextAnimArg::Fade) => TextAnim::Fade,
+                    Some(TextAnimArg::Slide) => TextAnim::Slide,
+                    Some(TextAnimArg::Rise) => TextAnim::Rise,
+                    _ => TextAnim::None,
+                },
+                color: match a.color.as_deref() {
+                    Some(h) => parse_hex(h).map(|c| [c[0], c[1], c[2], 255]).ok_or_else(|| ToolResult::error("color: #rrggbb"))?,
+                    None => [255, 255, 255, 255],
+                },
                 ..Default::default()
             };
             edit(ctx, Command::AddText { track, start: t(a.start_sec), duration: t(a.duration_sec), text: a.text, style: Some(style) })
@@ -1115,6 +1331,15 @@ fn pos_y(p: Position) -> f32 {
     }
 }
 
+fn parse_hex(s: &str) -> Option<[u8; 3]> {
+    let h = s.trim().trim_start_matches('#');
+    if h.len() != 6 {
+        return None;
+    }
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+}
+
 fn first_track(ctx: &ToolCtx, kind: TrackKind) -> Result<String, ToolResult> {
     let ed = ctx.editor.lock().unwrap();
     ed.project.tracks.iter().find(|t| t.kind == kind).map(|t| t.id.clone()).ok_or_else(|| ToolResult::error("немає доріжки потрібного типу; додай її через add_track"))
@@ -1159,7 +1384,7 @@ pub fn project_summary(p: &Project) -> Value {
         "name": p.name,
         "format": format!("{}x{} @ {:.3} fps", p.settings.width, p.settings.height, p.settings.fps()),
         "duration_sec": r2(p.duration()),
-        "tracks": p.tracks.iter().map(|t| json!({"id": t.id, "kind": t.kind, "name": t.name, "clips": t.clips.len(), "end_sec": r2(t.end()), "muted": t.muted, "volume_db": ((20.0 * t.volume.max(1e-4).log10()) * 10.0).round() / 10.0, "pan": t.pan, "solo": t.solo, "ducking": t.duck})).collect::<Vec<_>>(),
+        "tracks": p.tracks.iter().map(|t| json!({"id": t.id, "kind": t.kind, "name": t.name, "clips": t.clips.len(), "end_sec": r2(t.end()), "muted": t.muted, "volume_db": ((20.0 * t.volume.max(1e-4).log10()) * 10.0).round() / 10.0, "pan": t.pan, "solo": t.solo, "ducking": t.duck, "blend": t.blend.ffmpeg()})).collect::<Vec<_>>(),
         "master_audio": p.master,
         "media": p.media.iter().map(|m| json!({"id": m.id, "name": m.name, "duration_sec": r2(m.duration)})).collect::<Vec<_>>(),
         "markers": p.markers.iter().map(|m| json!({"at": r2(m.at), "label": m.label})).collect::<Vec<_>>(),
@@ -1198,6 +1423,12 @@ pub fn timeline_json(p: &Project, s: Time, e: Time) -> Value {
                     }
                     if !c.grade.is_default() {
                         v["color_grade"] = json!(c.grade);
+                    }
+                    if let Some(k) = c.chroma {
+                        v["chroma_key"] = json!({"color": format!("#{:02x}{:02x}{:02x}", k.color[0], k.color[1], k.color[2]), "similarity": k.similarity, "softness": k.blend});
+                    }
+                    if let Some(st) = &c.stabilize {
+                        v["stabilize"] = json!({"strength": st.strength, "accurate": st.analysis.is_some()});
                     }
                     if !c.keys.is_empty() {
                         // Ключі в часі таймлайну.
@@ -1402,6 +1633,34 @@ mod tests {
         assert!(r.is_error);
         let r = execute("finish", &json!({"summary": "Готово"}), &ctx).await;
         assert_eq!(r.control, Some(Control::Finish("Готово".into())));
+    }
+
+    #[tokio::test]
+    async fn compositing_and_subtitle_tools() {
+        let (ctx, m, v) = setup();
+        let r = execute("add_clip", &json!({"track_id": v, "asset_id": m, "source_start_sec": 0.0, "source_end_sec": 10.0}), &ctx).await;
+        let clip = r.changed[0].clone();
+        let r = execute("chroma_key", &json!({"clip_id": clip, "color": "#0047bb", "similarity": 0.3}), &ctx).await;
+        assert!(!r.is_error, "{:?}", r.content);
+        let r = execute("set_blend_mode", &json!({"track_id": v, "mode": "screen"}), &ctx).await;
+        assert!(!r.is_error, "{:?}", r.content);
+        let r = execute("stabilize", &json!({"clip_id": clip, "strength": 0.8, "accurate": false}), &ctx).await;
+        assert!(!r.is_error, "{:?}", r.content);
+        {
+            let ed = ctx.editor.lock().unwrap();
+            let c = ed.project.clip(&clip).unwrap();
+            assert_eq!(c.chroma.unwrap().color, [0, 0x47, 0xbb]);
+            assert_eq!(c.stabilize.as_ref().unwrap().strength, 0.8);
+            assert_eq!(ed.project.tracks[0].blend, BlendMode::Screen);
+        }
+        let srt = "1\n00:00:01,000 --> 00:00:02,500\nПривіт\n\n2\n00:00:03,000 --> 00:00:04,000\nСвіт\n";
+        let r = execute("import_subtitles", &json!({"srt": srt, "offset_sec": 1.0}), &ctx).await;
+        assert!(!r.is_error, "{:?}", r.content);
+        let r = execute("add_text", &json!({"start_sec": 6.0, "duration_sec": 2.0, "text": "Ім'я", "align": "left", "animation": "slide", "color": "#ffd60a"}), &ctx).await;
+        assert!(!r.is_error, "{:?}", r.content);
+        let r = execute("export_subtitles", &json!({}), &ctx).await;
+        let body = r.content[0]["text"].as_str().unwrap();
+        assert!(body.contains("00:00:02,000 --> 00:00:03,500") && body.contains("Ім'я"), "{body}");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Модель проєкту: медіа, доріжки, кліпи. Серіалізується в JSON (`*.erproj`).
 
 use crate::audio::{AudioFx, MasterAudio};
+use crate::compose::{BlendMode, ChromaKey, Stabilize, TextAlign, TextAnim};
 use crate::grade::Grade;
 use crate::keys::{Keyframes, SpeedPoint, Transform};
 use crate::time::Time;
@@ -150,11 +151,22 @@ pub struct TextStyle {
     /// Вертикальна позиція 0.0 (верх) .. 1.0 (низ).
     pub y: f32,
     pub highlight_words: bool,
+    #[serde(default)]
+    pub align: TextAlign,
+    /// Відступ від краю (для лівого/правого вирівнювання), частка ширини.
+    #[serde(default = "margin")]
+    pub margin: f32,
+    #[serde(default)]
+    pub anim: TextAnim,
+}
+
+fn margin() -> f32 {
+    0.06
 }
 
 impl Default for TextStyle {
     fn default() -> Self {
-        TextStyle { size: 48.0, color: [255, 255, 255, 255], outline: true, background: false, y: 0.85, highlight_words: false }
+        TextStyle { size: 48.0, color: [255, 255, 255, 255], outline: true, background: false, y: 0.85, highlight_words: false, align: TextAlign::Center, margin: 0.06, anim: TextAnim::None }
     }
 }
 
@@ -205,6 +217,12 @@ pub struct Clip {
     /// Звукові ефекти кліпа.
     #[serde(default, skip_serializing_if = "AudioFx::is_default")]
     pub audio_fx: AudioFx,
+    /// Хромакей.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chroma: Option<ChromaKey>,
+    /// Стабілізація.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stabilize: Option<Stabilize>,
 }
 
 impl Clip {
@@ -255,6 +273,9 @@ pub struct Track {
     /// Автоприглушення (дакінг): доріжка тихшає, коли звучать інші (голос). 0..1 — сила.
     #[serde(default)]
     pub duck: Option<f32>,
+    /// Режим накладання відеодоріжки на нижні.
+    #[serde(default)]
+    pub blend: BlendMode,
 }
 
 fn one() -> f32 {
@@ -263,7 +284,7 @@ fn one() -> f32 {
 
 impl Track {
     pub fn new(id: String, kind: TrackKind, name: String) -> Track {
-        Track { id, kind, name, clips: vec![], muted: false, hidden: false, locked: false, volume: 1.0, pan: 0.0, solo: false, duck: None }
+        Track { id, kind, name, clips: vec![], muted: false, hidden: false, locked: false, volume: 1.0, pan: 0.0, solo: false, duck: None, blend: BlendMode::Normal }
     }
 }
 

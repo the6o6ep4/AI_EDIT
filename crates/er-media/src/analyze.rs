@@ -163,3 +163,17 @@ mod tests {
         assert_eq!(w[0].end, Time::from_secs(1.5));
     }
 }
+
+/// Аналіз тремтіння камери (vidstabdetect) для діапазону джерела; результат — файл `trf`.
+pub fn stabilize_analyze(path: &Path, start: Time, len: Time, trf: &Path) -> anyhow::Result<()> {
+    let esc = trf.to_string_lossy().replace('\\', "/").replace(':', "\\:").replace('\'', "\\'");
+    let out = crate::command(crate::ffmpeg_bin())
+        .args(["-v", "error", "-y", "-ss", &format!("{:.4}", start.secs()), "-t", &format!("{:.4}", len.secs() + 0.5), "-i"])
+        .arg(path)
+        .args(["-an", "-vf", &format!("vidstabdetect=shakiness=6:accuracy=12:result='{esc}'"), "-f", "null", "-"])
+        .output()?;
+    if !out.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("vidstabdetect"));
+    }
+    Ok(())
+}

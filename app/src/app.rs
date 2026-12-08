@@ -1,6 +1,7 @@
 //! Головне вікно: стан програми, логіка, розкладка. Панелі — у `panels`, вікна — у `windows`.
 
 mod color_ui;
+mod compose_ui;
 mod mixer;
 mod panels;
 mod windows;
@@ -92,6 +93,15 @@ enum Job {
     ExportProgress(f32),
     ExportDone(Result<PathBuf, String>),
     KeyChecked(Result<(), String>),
+    /// Точний аналіз тремтіння завершено для кліпа.
+    StabDone(String, Result<StabAnalysis, String>),
+}
+
+/// Що бере піпетка з прев'ю.
+#[derive(Clone, Copy, PartialEq)]
+enum PickTarget {
+    Qualifier,
+    Chroma,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -186,8 +196,10 @@ pub struct EditRoomApp {
     /// Перейменування доріжки: (id, нова назва).
     rename_track: Option<(String, String)>,
     scopes: crate::scopes::Scopes,
-    /// Піпетка кваліфікатора: id кліпа, для якого вибираємо колір з прев'ю.
-    color_pick: Option<String>,
+    /// Піпетка: id кліпа і що саме вибираємо кольором з прев'ю.
+    color_pick: Option<(String, PickTarget)>,
+    /// Кліпи, для яких зараз іде аналіз стабілізації.
+    stab_running: std::collections::HashSet<String>,
     show_mixer: bool,
     meter_disp: [f32; 2],
 }
@@ -238,6 +250,7 @@ impl EditRoomApp {
             audio_rev: 0,
             scopes: crate::scopes::Scopes::new(),
             color_pick: None,
+            stab_running: Default::default(),
             show_mixer: false,
             meter_disp: [0.0; 2],
             rename_track: None,
@@ -422,6 +435,55 @@ impl EditRoomApp {
             }
             Err(e) => self.toast(format!("Не вдалося відкрити: {e}"), true),
         }
+    }
+
+    /// Експорт текстових кліпів (вибраної текстової доріжки або всіх видимих) у SRT.
+    fn export_srt(&mut self) {
+        let (srt, name) = {
+            let p = &self.editor.lock().unwrap().project;
+            let track = self.selected.as_ref().and_then(|id| p.find_clip(id)).map(|(ti, _)| &p.tracks[ti]).filter(|t| t.kind == TrackKind::Text).map(|t| t.id.clone());
+            (er_core::srt::to_srt(p, track.as_deref()), p.name.clone())
+        };
+        if srt.trim().is_empty() {
+            return self.toast("Немає текстових кліпів для субтитрів", true);
+        }
+        let Some(out) = rfd::FileDialog::new().add_filter("SRT", &["srt"]).set_file_name(format!("{name}.srt")).save_file() else {
+            return;
+        };
+        match std::fs::write(&out, srt) {
+            Ok(()) => self.toast(format!("Субтитри збережено: {}", out.display()), false),
+            Err(e) => self.toast(format!("Не вдалося зберегти: {e}"), true),
+        }
+    }
+
+    /// Імпорт SRT на нову текстову доріжку «Субтитри» одним кроком скасування.
+    fn import_srt(&mut self) {
+        let Some(path) = rfd::FileDialog::new().add_filter("SRT", &["srt"]).pick_file() else {
+            return;
+        };
+        let items = match std::fs::read_to_string(&path) {
+            Ok(s) => er_core::srt::parse_srt(&s),
+            Err(e) => return self.toast(format!("Не вдалося прочитати: {e}"), true),
+        };
+        if items.is_empty() {
+            return self.toast("У файлі немає субтитрів", true);
+        }
+        let merge = format!("srt-import-{}", self.editor.lock().unwrap().revision);
+        let style = TextStyle { size: 46.0, y: 0.86, background: true, outline: false, ..Default::default() };
+        let mut ed = self.editor.lock().unwrap();
+        let r = ed.apply_merged(Command::AddTrack { kind: TrackKind::Text, name: Some("Субтитри".into()), index: None }, EditOrigin::User, Some(&merge));
+        let Some(track) = r.ok().and_then(|ids| ids.first().cloned()) else {
+            drop(ed);
+            return self.toast("Не вдалося створити доріжку", true);
+        };
+        let mut n = 0;
+        for cmd in er_core::srt::subtitle_commands(&track, &items, &style) {
+            if ed.apply_merged(cmd, EditOrigin::User, Some(&merge)).is_ok() {
+                n += 1;
+            }
+        }
+        drop(ed);
+        self.toast(format!("Імпортовано {n} субтитрів"), false);
     }
 
     fn start_export(&mut self, ctx: &egui::Context) {
