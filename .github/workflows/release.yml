@@ -37,6 +37,7 @@ jobs:
           $lic = Get-ChildItem -Recurse ffmpeg-tmp -Filter LICENSE.txt | Select-Object -First 1
           if ($lic) { Copy-Item $lic.FullName dist\FFMPEG-LICENSE.txt } else { "FFmpeg (GPL) https://ffmpeg.org/legal.html" | Out-File dist\FFMPEG-LICENSE.txt }
           Copy-Item target\release\edit-room.exe dist\
+          Copy-Item target\release\edit-room-mcp.exe dist\
           Copy-Item README.md dist\
           .\dist\ffmpeg.exe -version | Select-Object -First 1
       - name: Inno Setup
@@ -61,6 +62,6 @@ jobs:
 
             1. Завантаж `EditRoom-Setup-*.exe` і запусти.
             2. Якщо Windows покаже «Windows захистив ваш ПК», натисни «Докладніше» → «Усе одно запустити» (програма поки не підписана сертифікатом).
-            3. Відкрий Edit Room → ⚙ Налаштування → встав API-ключ Anthropic.
+            3. Наприкінці установки лиши галочку «Підключити до Claude Desktop і Claude Code», потім повністю перезапусти Claude Desktop і напиши в чаті, що змонтувати.
 
             Портативна версія без установки: `*-windows-portable.zip` (розпакуй і запусти `edit-room.exe`).

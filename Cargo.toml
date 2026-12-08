@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/er-core", "crates/er-media", "crates/er-agent", "app"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT"
 
@@ -15,8 +15,6 @@ thiserror = "1"
 anyhow = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
-futures-util = "0.3"
 tracing = "0.1"
 er-core = { path = "crates/er-core" }
 er-media = { path = "crates/er-media" }

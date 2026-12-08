@@ -7,50 +7,8 @@ impl EditRoomApp {
     pub(super) fn settings_window(&mut self, ctx: &egui::Context) {
         let mut open = self.show_settings;
         egui::Window::new("Налаштування").open(&mut open).default_size([460.0, 520.0]).show(ctx, |ui| {
-            ui.heading("API-ключ Anthropic");
-            ui.label(&self.key_status);
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.key_input).password(true).hint_text("sk-ant-…").desired_width(260.0));
-                if ui.button("Зберегти").clicked() && !self.key_input.trim().is_empty() {
-                    let key = self.key_input.trim().to_string();
-                    self.key_status = match secrets::save_key(&key) {
-                        Ok(()) => format!("Збережено в системному сховищі: {}", secrets::mask(&key)),
-                        Err(e) => format!("Системне сховище недоступне ({e}). Ключ діє до закриття програми."),
-                    };
-                    self.api_key = Some(key.clone());
-                    self.key_input.clear();
-                    let tx = self.jobs_tx.clone();
-                    let ctx = ctx.clone();
-                    self.rt.spawn(async move {
-                        let r = match ClaudeClient::new(key) {
-                            Ok(c) => c.verify_key().await.map_err(|e| e.to_string()),
-                            Err(e) => Err(e.to_string()),
-                        };
-                        let _ = tx.send(Job::KeyChecked(r));
-                        ctx.request_repaint();
-                    });
-                }
-                if self.api_key.is_some() && ui.button("Видалити").clicked() {
-                    secrets::delete_key();
-                    self.api_key = None;
-                    self.key_status = "Ключ видалено".into();
-                }
-            });
-            ui.label(RichText::new("Ключ зберігається лише в системному сховищі паролів і ніколи не пишеться у файл проєкту чи логи.").small().weak());
-            ui.separator();
-            ui.heading("Агент");
-            egui::ComboBox::from_label("Модель").selected_text(MODELS.iter().find(|m| m.0 == self.prefs.model).map(|m| m.1).unwrap_or(&self.prefs.model)).show_ui(ui, |ui| {
-                for (id, label) in MODELS {
-                    ui.selectable_value(&mut self.prefs.model, id.to_string(), *label);
-                }
-            });
-            egui::ComboBox::from_label("Глибина міркувань (effort)").selected_text(&self.prefs.effort).show_ui(ui, |ui| {
-                for e in EFFORTS {
-                    ui.selectable_value(&mut self.prefs.effort, e.to_string(), *e);
-                }
-            });
-            ui.add(egui::DragValue::new(&mut self.prefs.budget_usd).range(0.1..=50.0).speed(0.1).prefix("Ліміт на запуск: $"));
-            ui.checkbox(&mut self.prefs.describe_scenes, "Описувати сцени швидкою моделлю (Haiku 5.5) перед монтажем");
+            ui.heading("Claude");
+            self.claude_connect_ui(ui);
             ui.separator();
             ui.heading("Розпізнавання мови (whisper.cpp)");
             ui.label(RichText::new("Потрібне для субтитрів і нарізки по фразах. Вкажи шлях до whisper-cli і моделі ggml.").small());
@@ -147,12 +105,56 @@ impl EditRoomApp {
                 }
                 Job::FollowDone(clip, r) => self.follow_done(clip, r),
                 Job::ToolDone { name, input, ok, summary, text } => self.tool_done(name, input, ok, summary, text),
-                Job::KeyChecked(r) => match r {
-                    Ok(()) => self.key_status = format!("{}: ключ працює", self.key_status),
-                    Err(e) => self.key_status = format!("Ключ не пройшов перевірку: {e}"),
-                },
+                Job::Mcp(e) => self.handle_mcp(e),
             }
         }
+    }
+
+    /// Підключення Claude Desktop / Claude Code (MCP): Claude працює за підпискою, без API-ключа.
+    pub(super) fn claude_connect_ui(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new("Claude монтує через твою підписку: напиши завдання в Claude Desktop або Claude Code, а зміни з'являтимуться тут наживо. Ключі й окрема оплата не потрібні.")
+                .small(),
+        );
+        let server = crate::mcp_link::mcp_server_exe();
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(server.is_some(), |ui| {
+                if ui.button("Підключити до Claude Desktop").clicked() {
+                    if let Some(s) = &server {
+                        self.agent.connect_msg = Some(match crate::mcp_link::install_claude_desktop(s) {
+                            Ok(_) => ("Готово. Повністю закрий Claude Desktop (і в треї) та відкрий знову — у чаті з'явиться інструмент edit-room.".into(), false),
+                            Err(e) => (format!("Не вдалося: {e}"), true),
+                        });
+                    }
+                }
+                if ui.button("Підключити до Claude Code").clicked() {
+                    if let Some(s) = &server {
+                        self.agent.connect_msg = Some(match crate::mcp_link::install_claude_code(s) {
+                            Ok(()) => ("Готово. У новій сесії Claude Code інструменти edit-room уже доступні.".into(), false),
+                            Err(e) => {
+                                let cmd = crate::mcp_link::claude_code_command(s);
+                                ui.ctx().copy_text(cmd.clone());
+                                (format!("{e}. Команду скопійовано, виконай її в терміналі:\n{cmd}"), true)
+                            }
+                        });
+                    }
+                }
+            });
+        });
+        if server.is_none() {
+            ui.label(RichText::new("Не знайдено edit-room-mcp поруч із програмою — перевстанови Edit Room.").small().color(theme::ERR));
+        }
+        if let Some((m, e)) = &self.agent.connect_msg {
+            ui.label(RichText::new(m).small().color(if *e { theme::ERR } else { theme::OK }));
+        }
+        let s = self.mcp.lock().unwrap();
+        let status = match (&s.error, s.port, s.last_call) {
+            (Some(e), _, _) => format!("Міст не запустився: {e}"),
+            (_, Some(_), Some(t)) => format!("Claude на зв'язку (останній виклик {} с тому)", t.elapsed().as_secs()),
+            (_, Some(_), None) => "Чекаю на Claude: напиши йому завдання в чаті".into(),
+            _ => "Запускаю міст…".into(),
+        };
+        ui.label(RichText::new(status).small().weak());
     }
 
     pub(super) fn rename_window(&mut self, ctx: &egui::Context) {

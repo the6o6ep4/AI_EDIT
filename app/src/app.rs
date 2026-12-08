@@ -1,5 +1,6 @@
 //! Головне вікно: стан програми, логіка, розкладка. Панелі — у `panels`, вікна — у `windows`.
 
+mod bridge;
 mod color_ui;
 mod compose_ui;
 mod tools_ui;
@@ -11,37 +12,22 @@ mod windows;
 use crate::audio::AudioPlayer;
 use crate::media_cache::MediaCache;
 use crate::preview::Preview;
-use crate::secrets;
 use crate::theme;
 use crate::timeline::{self, TimelineState};
 use eframe::egui;
-use er_agent::{AgentConfig, AgentEvent, AgentHandle, ClaudeClient, RunMode, UserReply};
 use er_core::*;
 use er_media::analyze::WhisperConfig;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-const MODELS: &[(&str, &str)] = &[
-    ("claude-opus-5-5", "Opus 5.5 — рекомендовано"),
-    ("claude-sonnet-5-5", "Sonnet 5.5 — дешевше, швидше"),
-    ("claude-fable-5-2", "Fable 5.2 — найсильніша, дорожча"),
-    ("claude-haiku-5-5", "Haiku 5.5 — найдешевша"),
-];
-const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
-    pub model: String,
-    pub effort: String,
-    pub mode: u8,
-    pub budget_usd: f64,
     pub step_delay_ms: u64,
-    pub describe_scenes: bool,
     pub follow_agent: bool,
     pub whisper_bin: String,
     pub whisper_model: String,
@@ -54,12 +40,7 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Prefs {
-            model: er_agent::DEFAULT_MODEL.into(),
-            effort: "high".into(),
-            mode: 1,
-            budget_usd: 2.0,
             step_delay_ms: 350,
-            describe_scenes: true,
             follow_agent: true,
             whisper_bin: String::new(),
             whisper_model: String::new(),
@@ -72,14 +53,6 @@ impl Default for Prefs {
 }
 
 impl Prefs {
-    fn run_mode(&self) -> RunMode {
-        match self.mode {
-            0 => RunMode::Auto,
-            2 => RunMode::StepByStep,
-            _ => RunMode::ApprovePlan,
-        }
-    }
-
     fn whisper(&self) -> Option<WhisperConfig> {
         if !self.whisper_bin.trim().is_empty() && !self.whisper_model.trim().is_empty() {
             Some(WhisperConfig { bin: self.whisper_bin.trim().into(), model: self.whisper_model.trim().into(), language: self.whisper_lang.clone() })
@@ -94,7 +67,8 @@ enum Job {
     Error(String),
     ExportProgress(f32),
     ExportDone(Result<PathBuf, String>),
-    KeyChecked(Result<(), String>),
+    /// Подія від Claude через MCP-міст.
+    Mcp(bridge::McpEvent),
     /// Точний аналіз тремтіння завершено для кліпа.
     StabDone(String, Result<StabAnalysis, String>),
     /// Інструмент з меню «Інструменти» завершився.
@@ -117,11 +91,7 @@ enum PickTarget {
 #[derive(Clone, Copy, PartialEq)]
 enum FeedKind {
     Status,
-    Thinking,
-    Text,
     Tool,
-    Plan,
-    Error,
     Done,
 }
 
@@ -130,12 +100,6 @@ struct FeedItem {
     text: String,
     ok: Option<bool>,
     id: Option<String>,
-}
-
-enum Awaiting {
-    Plan,
-    Step(String),
-    Ask(String),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -155,26 +119,18 @@ enum RightTab {
 
 #[derive(Default)]
 struct AgentUi {
-    handle: Option<AgentHandle>,
-    task: String,
+    /// Стрічка дій Claude.
     feed: Vec<FeedItem>,
-    awaiting: Option<Awaiting>,
-    feedback: String,
-    cost: f64,
-    tokens: (u64, u64),
-    running: bool,
-    paused: bool,
-    /// Запуск завершився і чекає рішення "прийняти / відкотити".
-    review: Option<u32>,
+    /// Результат кнопки «Підключити до Claude».
+    connect_msg: Option<(String, bool)>,
 }
 
 pub struct EditRoomApp {
     editor: Arc<Mutex<Editor>>,
     rt: tokio::runtime::Runtime,
     prefs: Prefs,
-    api_key: Option<String>,
-    key_input: String,
-    key_status: String,
+    /// Спільний стан з MCP-мостом.
+    mcp: Arc<Mutex<bridge::Shared>>,
     show_settings: bool,
     show_export: bool,
     export_progress: Option<f32>,
@@ -236,14 +192,15 @@ impl EditRoomApp {
         let arg_path = std::env::args().nth(1).map(PathBuf::from).filter(|p| p.extension().map(|e| e == "erproj").unwrap_or(false));
         let project = arg_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| Project::from_json(&s).ok()).unwrap_or_else(|| Project::new("Новий проєкт"));
         let aspect = project.settings.width as f32 / project.settings.height as f32;
-        let api_key = secrets::load_key();
+        let editor = Arc::new(Mutex::new(Editor::new(project)));
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio");
+        let mcp = Arc::new(Mutex::new(bridge::Shared { whisper: prefs.whisper(), project_path: arg_path.clone(), step_delay_ms: prefs.step_delay_ms, ..Default::default() }));
+        bridge::start(&rt, editor.clone(), mcp.clone(), jobs_tx.clone(), cc.egui_ctx.clone());
         EditRoomApp {
-            editor: Arc::new(Mutex::new(Editor::new(project))),
-            rt: tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio"),
+            editor,
+            rt,
             prefs,
-            key_status: api_key.as_ref().map(|k| format!("Ключ збережено: {}", secrets::mask(k))).unwrap_or_else(|| "Ключ не задано".into()),
-            api_key,
-            key_input: String::new(),
+            mcp,
             show_settings: false,
             show_export: false,
             export_progress: None,
@@ -545,130 +502,62 @@ impl EditRoomApp {
 
     // ------------------------------------------------------------------ агент
 
-    fn start_agent(&mut self) {
-        let Some(key) = self.api_key.clone() else {
-            self.show_settings = true;
-            return;
-        };
-        let client = match ClaudeClient::new(key) {
-            Ok(c) => c,
-            Err(e) => return self.toast(e.to_string(), true),
-        };
-        self.stop_playback();
-        self.right_tab = RightTab::Agent;
-        let cfg = AgentConfig {
-            model: self.prefs.model.clone(),
-            effort: self.prefs.effort.clone(),
-            mode: self.prefs.run_mode(),
-            step_delay_ms: self.prefs.step_delay_ms,
-            describe_scenes: self.prefs.describe_scenes,
-            budget_usd: self.prefs.budget_usd,
-            ..Default::default()
-        };
-        let handle = er_agent::spawn(self.rt.handle(), client, self.editor.clone(), self.agent.task.clone(), cfg);
-        self.agent.feed.clear();
-        self.agent.feed.push(FeedItem { kind: FeedKind::Status, text: format!("Запуск #{}: {}", handle.run, self.agent.task.trim()), ok: None, id: None });
-        self.agent.handle = Some(handle);
-        self.agent.running = true;
-        self.agent.paused = false;
-        self.agent.review = None;
-        self.agent.awaiting = None;
-        self.agent.cost = 0.0;
-    }
-
-    fn reply(&mut self, r: UserReply) {
-        if let Some(h) = &self.agent.handle {
-            let _ = h.replies.send(r);
-        }
-        self.agent.awaiting = None;
-        self.agent.feedback.clear();
-    }
-
-    fn push_delta(&mut self, kind: FeedKind, t: String) {
-        match self.agent.feed.last_mut() {
-            Some(last) if last.kind == kind => last.text.push_str(&t),
-            _ => self.agent.feed.push(FeedItem { kind, text: t, ok: None, id: None }),
-        }
-    }
-
-    fn poll_agent(&mut self) {
-        let mut events = vec![];
-        if let Some(h) = &mut self.agent.handle {
-            while let Ok(e) = h.events.try_recv() {
-                events.push(e);
+    /// Події від Claude (MCP): стрічка дій, підсвічування змін, підсумок.
+    fn handle_mcp(&mut self, e: bridge::McpEvent) {
+        use bridge::McpEvent;
+        match e {
+            McpEvent::Started { id, name } => {
+                self.agent.feed.retain(|f| f.kind != FeedKind::Status);
+                self.agent.feed.push(FeedItem { kind: FeedKind::Tool, text: format!("{name}…"), ok: None, id: Some(id) });
+                if self.agent.feed.len() > 400 {
+                    self.agent.feed.drain(..100);
+                }
             }
-        }
-        for e in events {
-            match e {
-                AgentEvent::Status(s) => {
-                    if let Some(last) = self.agent.feed.last_mut().filter(|l| l.kind == FeedKind::Status) {
-                        last.text = s;
-                    } else {
-                        self.agent.feed.push(FeedItem { kind: FeedKind::Status, text: s, ok: None, id: None });
-                    }
+            McpEvent::Finished { id, ok, summary, changed } => {
+                if let Some(item) = self.agent.feed.iter_mut().rev().find(|f| f.id.as_deref() == Some(&id)) {
+                    item.text = summary;
+                    item.ok = Some(ok);
                 }
-                AgentEvent::Thinking(t) => self.push_delta(FeedKind::Thinking, t),
-                AgentEvent::Text(t) => self.push_delta(FeedKind::Text, t),
-                AgentEvent::ToolStarted { id, name, .. } => {
-                    self.agent.feed.retain(|f| f.kind != FeedKind::Status);
-                    self.agent.feed.push(FeedItem { kind: FeedKind::Tool, text: format!("{name}…"), ok: None, id: Some(id) })
-                }
-                AgentEvent::ToolFinished { id, ok, summary, changed } => {
-                    if let Some(item) = self.agent.feed.iter_mut().rev().find(|f| f.id.as_deref() == Some(&id)) {
-                        item.text = summary;
-                        item.ok = Some(ok);
-                    }
-                    if !changed.is_empty() {
-                        self.timeline.flash(&changed);
-                        if self.prefs.follow_agent {
-                            let p = &self.editor.lock().unwrap().project;
-                            if let Some(c) = changed.iter().find_map(|id| p.clip(id)) {
-                                self.playhead = c.start;
-                                self.timeline.reveal(c.start, self.tl_width);
-                            }
+                if !changed.is_empty() {
+                    self.timeline.flash(&changed);
+                    if self.prefs.follow_agent {
+                        let p = &self.editor.lock().unwrap().project;
+                        if let Some(c) = changed.iter().find_map(|id| p.clip(id)) {
+                            self.playhead = c.start;
+                            self.timeline.reveal(c.start, self.tl_width);
                         }
                     }
                 }
-                AgentEvent::Plan(steps) => {
-                    let text = steps.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1)).collect::<Vec<_>>().join("\n");
-                    self.agent.feed.push(FeedItem { kind: FeedKind::Plan, text, ok: None, id: None });
-                    if self.prefs.run_mode() != RunMode::Auto {
-                        self.agent.awaiting = Some(Awaiting::Plan);
-                    }
-                }
-                AgentEvent::AwaitApproval { description, .. } => self.agent.awaiting = Some(Awaiting::Step(description)),
-                AgentEvent::AskUser(q) => self.agent.awaiting = Some(Awaiting::Ask(q)),
-                AgentEvent::Usage { usage, cost_usd } => {
-                    self.agent.cost = cost_usd;
-                    self.agent.tokens = (usage.input_tokens + usage.cache_read_input_tokens + usage.cache_creation_input_tokens, usage.output_tokens);
-                }
-                AgentEvent::Finished(s) => {
-                    self.agent.feed.retain(|f| f.kind != FeedKind::Status);
-                    self.agent.feed.push(FeedItem { kind: FeedKind::Done, text: s, ok: Some(true), id: None });
-                    self.end_run();
-                }
-                AgentEvent::Error(e) => {
-                    self.agent.feed.retain(|f| f.kind != FeedKind::Status);
-                    self.agent.feed.push(FeedItem { kind: FeedKind::Error, text: e, ok: Some(false), id: None });
-                    self.end_run();
-                }
-                AgentEvent::Stopped => {
-                    self.agent.feed.push(FeedItem { kind: FeedKind::Error, text: "Зупинено".into(), ok: Some(false), id: None });
-                    self.end_run();
-                }
+            }
+            McpEvent::Done(s) => {
+                self.agent.feed.push(FeedItem { kind: FeedKind::Done, text: s, ok: Some(true), id: None });
+                self.right_tab = RightTab::Agent;
+            }
+            McpEvent::Replaced(path) => {
+                self.project_path = path;
+                self.playhead = Time::ZERO;
+                self.selected = None;
+                self.preview.invalidate();
+                self.stop_playback();
+            }
+            McpEvent::Saved(path) => {
+                self.toast(format!("Claude зберіг {}", path.display()), false);
+                self.project_path = Some(path);
             }
         }
     }
 
-    fn end_run(&mut self) {
-        self.agent.running = false;
-        self.agent.awaiting = None;
-        let ed = self.editor.lock().unwrap();
-        self.agent.review = ed.active_run().filter(|r| ed.run_steps(*r) > 0);
-        drop(ed);
-        if self.agent.review.is_none() {
-            self.editor.lock().unwrap().accept_agent_run();
-        }
+    /// Чи Claude щось робив в останні секунди (для індикатора).
+    fn claude_active(&self) -> bool {
+        self.mcp.lock().unwrap().last_call.map(|t| t.elapsed().as_secs_f32() < 12.0).unwrap_or(false)
+    }
+
+    /// Синхронізація стану вікна з мостом (раз на кадр).
+    fn sync_mcp(&mut self) {
+        let mut s = self.mcp.lock().unwrap();
+        s.project_path = self.project_path.clone();
+        s.step_delay_ms = self.prefs.step_delay_ms;
+        s.whisper = self.prefs.whisper();
     }
 
     // ------------------------------------------------------------------ UI
@@ -842,7 +731,7 @@ impl eframe::App for EditRoomApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_jobs();
-        self.poll_agent();
+        self.sync_mcp();
         self.shortcuts(&ctx);
 
         // Перетягування файлів у вікно.

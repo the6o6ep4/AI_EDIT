@@ -37,4 +37,6 @@ jobs:
           path: |
             target/release/edit-room
             target/release/edit-room.exe
+            target/release/edit-room-mcp
+            target/release/edit-room-mcp.exe
           if-no-files-found: ignore

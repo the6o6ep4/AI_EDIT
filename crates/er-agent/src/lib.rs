@@ -1,8 +1,4 @@
-//! Агент Claude: клієнт API, інструменти редагування і цикл роботи.
+//! Інструменти монтажу для Claude і протокол MCP, через який Claude (за підпискою) ними користується.
 
-pub mod client;
-pub mod runner;
+pub mod mcp;
 pub mod tools;
-
-pub use client::{ClaudeClient, Usage, DEFAULT_MODEL, FAST_MODEL};
-pub use runner::{spawn, AgentConfig, AgentControl, AgentEvent, AgentHandle, RunMode, UserReply};

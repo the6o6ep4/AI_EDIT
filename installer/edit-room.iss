@@ -37,6 +37,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#SourceDir}\edit-room.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\edit-room-mcp.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\ffprobe.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\FFMPEG-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
@@ -55,4 +56,6 @@ Root: HKA; Subkey: "Software\Classes\EditRoom.Project\DefaultIcon"; ValueType: s
 Root: HKA; Subkey: "Software\Classes\EditRoom.Project\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\edit-room.exe"" ""%1"""
 
 [Run]
+; Підключення до Claude Desktop / Claude Code (MCP): Claude монтує через підписку.
+Filename: "{app}\edit-room-mcp.exe"; Parameters: "--install"; Description: "Підключити до Claude Desktop і Claude Code"; Flags: postinstall runhidden waituntilterminated skipifsilent
 Filename: "{app}\edit-room.exe"; Description: "{cm:LaunchProgram,Edit Room}"; Flags: nowait postinstall skipifsilent

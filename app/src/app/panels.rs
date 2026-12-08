@@ -337,9 +337,9 @@ impl EditRoomApp {
                 if icon_button(ui, icon::GEAR, "Налаштування").clicked() {
                     self.show_settings = true;
                 }
-                if self.agent.running {
+                if self.claude_active() {
                     ui.spinner();
-                    ui.label(RichText::new(format!("{} агент працює", icon::ROBOT)).color(theme::AGENT));
+                    ui.label(RichText::new(format!("{} Claude працює", icon::SPARKLE)).color(theme::AGENT));
                 }
                 if let Some((msg, at, err)) = &self.toast {
                     if at.elapsed().as_secs_f32() < 5.0 {
@@ -978,140 +978,75 @@ impl EditRoomApp {
     }
 
     fn agent_panel(&mut self, ui: &mut egui::Ui) {
-        if self.api_key.is_none() {
+        let (connected, paused, stopped) = {
+            let s = self.mcp.lock().unwrap();
+            (s.last_call.is_some(), s.paused, s.stopped)
+        };
+        let active = self.claude_active();
+        if !connected {
             egui::Frame::new().fill(theme::ACCENT_SOFT).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("Підключи Claude").strong());
-                ui.label(RichText::new("Встав API-ключ Anthropic, і агент змонтує відео за твоїм описом.").small());
-                if ui.button(format!("{}  Додати ключ", icon::GEAR)).clicked() {
-                    self.show_settings = true;
-                }
+                ui.label(RichText::new("Монтаж з Claude").strong());
+                ui.label(RichText::new("1. Натисни «Підключити» (один раз).\n2. Напиши в Claude Desktop, напр.: «Змонтуй 30-секундний ролик для Reels з файлів у папці D:\\Відео, прибери паузи, додай субтитри».\n3. Дивись, як Claude монтує тут, і прийми або відкоти зміни.").small());
+                ui.add_space(4.0);
+                self.claude_connect_ui(ui);
             });
             ui.add_space(6.0);
-        }
-
-        if !self.agent.running {
+        } else {
             egui::Frame::new().fill(theme::CARD).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.agent.task)
-                        .hint_text("Що змонтувати? Напр.: «30-секундний ролик для Reels з найкращих моментів, прибери паузи, додай субтитри»")
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY)
-                        .frame(egui::Frame::NONE),
-                );
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.selectable_value(&mut self.prefs.mode, 0, "Сам").on_hover_text("Агент працює від початку до кінця без зупинок");
-                    ui.selectable_value(&mut self.prefs.mode, 1, "З планом").on_hover_text("Спершу показує план і чекає твого OK");
-                    ui.selectable_value(&mut self.prefs.mode, 2, "Покроково").on_hover_text("Кожна зміна чекає підтвердження");
+                    if stopped {
+                        ui.label(RichText::new(format!("{}  Зупинено: Claude не може змінювати проєкт", icon::STOP)).strong().color(theme::ERR));
+                    } else if paused {
+                        ui.label(RichText::new(format!("{}  На паузі", icon::PAUSE)).strong().color(theme::AGENT));
+                    } else if active {
+                        ui.spinner();
+                        ui.label(RichText::new("Claude монтує…").strong().color(theme::AGENT));
+                    } else {
+                        ui.label(RichText::new(format!("{}  Claude на зв'язку", icon::SPARKLE)).strong().color(theme::AGENT));
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let can = self.api_key.is_some() && !self.agent.task.trim().is_empty() && self.agent.review.is_none();
-                        ui.add_enabled_ui(can, |ui| {
-                            if primary_button(ui, &format!("{}  Запустити", icon::SPARKLE)).clicked() {
-                                self.start_agent();
+                        if stopped {
+                            if ui.button(format!("{} Дозволити", icon::PLAY)).on_hover_text("Claude знову зможе змінювати проєкт").clicked() {
+                                self.mcp.lock().unwrap().stopped = false;
                             }
-                        });
-                    });
-                });
-            });
-        } else if let Some(h) = &self.agent.handle {
-            let ctl = h.control.clone();
-            egui::Frame::new().fill(theme::CARD).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(RichText::new(if self.agent.paused { "На паузі" } else { "Агент монтує…" }).strong().color(theme::AGENT));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(format!("{} Стоп", icon::STOP)).clicked() {
-                            ctl.stop.store(true, Ordering::Relaxed);
-                        }
-                        let (g, l) = if self.agent.paused { (icon::PLAY, "Далі") } else { (icon::PAUSE, "Пауза") };
-                        if ui.button(format!("{g} {l}")).clicked() {
-                            self.agent.paused = !self.agent.paused;
-                            ctl.paused.store(self.agent.paused, Ordering::Relaxed);
+                        } else {
+                            if ui.button(format!("{} Стоп", icon::STOP)).on_hover_text("Claude більше не зможе нічого змінити, поки не натиснеш «Дозволити»").clicked() {
+                                let mut s = self.mcp.lock().unwrap();
+                                s.stopped = true;
+                                s.paused = false;
+                            }
+                            let (g, l) = if paused { (icon::PLAY, "Далі") } else { (icon::PAUSE, "Пауза") };
+                            if ui.button(format!("{g} {l}")).clicked() {
+                                self.mcp.lock().unwrap().paused = !paused;
+                            }
                         }
                     });
                 });
-                let mut d = ctl.step_delay_ms.load(Ordering::Relaxed);
-                if slider_row(ui, "Темп, мс", &mut d, 0..=2000, "").on_hover_text("Пауза між кроками, щоб встигати стежити").changed() {
-                    ctl.step_delay_ms.store(d, Ordering::Relaxed);
-                    self.prefs.step_delay_ms = d;
+                slider_row(ui, "Темп, мс", &mut self.prefs.step_delay_ms, 0..=2000, "").on_hover_text("Пауза після кожної зміни, щоб встигати стежити");
+                if paused {
+                    hint(ui, "Можеш правити таймлайн — Claude побачить зміни, коли продовжиш.");
                 }
-                if self.agent.paused {
-                    hint(ui, "Можеш правити таймлайн — агент побачить зміни.");
-                }
+                hint(ui, "Завдання пиши в чаті Claude Desktop або Claude Code.");
             });
         }
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.prefs.follow_agent, "Стежити за змінами");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(format!("${:.3}", self.agent.cost)).monospace().color(theme::TEXT_DIM))
-                    .on_hover_text(format!("Токени: {} вх. / {} вих.", self.agent.tokens.0, self.agent.tokens.1));
-            });
-        });
+        ui.checkbox(&mut self.prefs.follow_agent, "Стежити за змінами");
 
-        // Картки, що чекають рішення.
-        let mut reply = None;
         let card = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
             egui::Frame::new().fill(theme::CARD).stroke(Stroke::new(1.0, theme::AGENT)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(10)).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 add(ui)
             });
         };
-        match &self.agent.awaiting {
-            Some(Awaiting::Plan) => {
-                let fb = &mut self.agent.feedback;
-                card(ui, &mut |ui| {
-                    ui.label(RichText::new("Погодити план?").strong());
-                    ui.add(egui::TextEdit::singleline(fb).hint_text("Що змінити (необов'язково)").desired_width(f32::INFINITY));
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, &format!("{} Погоджую", icon::CHECK)).clicked() {
-                            reply = Some(if fb.trim().is_empty() { UserReply::Approve } else { UserReply::Answer(fb.clone()) });
-                        }
-                        if ui.button("Переробити").clicked() {
-                            reply = Some(UserReply::Reject(Some(fb.clone()).filter(|s| !s.trim().is_empty())));
-                        }
-                    });
-                });
-            }
-            Some(Awaiting::Step(desc)) => {
-                let desc = desc.clone();
-                card(ui, &mut |ui| {
-                    ui.label(RichText::new("Наступний крок").strong());
-                    ui.label(RichText::new(&desc).monospace().small());
-                    ui.horizontal(|ui| {
-                        if primary_button(ui, &format!("{} Прийняти", icon::CHECK)).clicked() {
-                            reply = Some(UserReply::Approve);
-                        }
-                        if ui.button("Відхилити").clicked() {
-                            reply = Some(UserReply::Reject(None));
-                        }
-                    });
-                });
-            }
-            Some(Awaiting::Ask(q)) => {
-                let q = q.clone();
-                let fb = &mut self.agent.feedback;
-                card(ui, &mut |ui| {
-                    ui.label(RichText::new(format!("{}  {q}", icon::ROBOT)).strong());
-                    ui.add(egui::TextEdit::singleline(fb).desired_width(f32::INFINITY));
-                    if primary_button(ui, &format!("{} Відповісти", icon::PAPER_PLANE_TILT)).clicked() {
-                        reply = Some(UserReply::Answer(fb.clone()));
-                    }
-                });
-            }
-            None => {}
-        }
-        if let Some(r) = reply {
-            self.reply(r);
-        }
-
-        if let Some(run) = self.agent.review {
-            let steps = self.editor.lock().unwrap().run_steps(run);
+        let review = {
+            let ed = self.editor.lock().unwrap();
+            ed.active_run().map(|r| ed.run_steps(r)).filter(|n| *n > 0)
+        };
+        if let Some(steps) = review {
             let mut accept = None;
             card(ui, &mut |ui| {
-                ui.label(RichText::new(format!("Агент зробив {steps} змін. Залишити?")).strong());
+                ui.label(RichText::new(format!("Claude зробив змін: {steps}. Залишити?")).strong());
                 ui.horizontal(|ui| {
                     if primary_button(ui, &format!("{} Прийняти все", icon::CHECK)).clicked() {
                         accept = Some(true);
@@ -1123,13 +1058,9 @@ impl EditRoomApp {
                 hint(ui, "Потім можна правити вручну; Ctrl+Z скасовує по кроку.");
             });
             match accept {
-                Some(true) => {
-                    self.editor.lock().unwrap().accept_agent_run();
-                    self.agent.review = None;
-                }
+                Some(true) => self.editor.lock().unwrap().accept_agent_run(),
                 Some(false) => {
                     self.editor.lock().unwrap().revert_agent_run();
-                    self.agent.review = None;
                 }
                 None => {}
             }
@@ -1141,21 +1072,13 @@ impl EditRoomApp {
                 ui.add_space(20.0);
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new(icon::SPARKLE).size(32.0).color(theme::TEXT_FAINT));
-                    ui.label(RichText::new("Тут буде видно, що робить агент:\nміркування, кожну зміну й підсумок").color(theme::TEXT_FAINT));
+                    ui.label(RichText::new("Тут буде видно кожну зміну Claude\nі підсумок роботи").color(theme::TEXT_FAINT));
                 });
             }
-            for (i, f) in self.agent.feed.iter().enumerate() {
+            for f in self.agent.feed.iter() {
                 match f.kind {
                     FeedKind::Status => {
                         ui.label(RichText::new(&f.text).italics().color(theme::TEXT_FAINT));
-                    }
-                    FeedKind::Thinking => {
-                        egui::CollapsingHeader::new(RichText::new(format!("{}  Міркування", icon::BRAIN)).color(theme::TEXT_DIM)).id_salt(("think", i)).show(ui, |ui| {
-                            ui.label(RichText::new(&f.text).small().color(theme::TEXT_DIM));
-                        });
-                    }
-                    FeedKind::Text => {
-                        ui.label(&f.text);
                     }
                     FeedKind::Tool => {
                         let (g, col) = match f.ok {
@@ -1167,16 +1090,6 @@ impl EditRoomApp {
                             ui.label(RichText::new(g).color(col));
                             ui.label(RichText::new(&f.text).color(theme::TEXT));
                         });
-                    }
-                    FeedKind::Plan => {
-                        egui::Frame::new().fill(theme::CARD).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(8)).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(RichText::new("План").strong().color(theme::AGENT));
-                            ui.label(&f.text);
-                        });
-                    }
-                    FeedKind::Error => {
-                        ui.label(RichText::new(format!("{}  {}", icon::X, f.text)).color(theme::ERR));
                     }
                     FeedKind::Done => {
                         egui::Frame::new().fill(theme::CARD).stroke(Stroke::new(1.0, theme::OK)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(8)).show(ui, |ui| {
@@ -1410,7 +1323,7 @@ impl EditRoomApp {
             match a {
                 timeline::Action::Seek(t) => self.seek(t),
                 timeline::Action::Select(s) => {
-                    if s.is_some() && !self.agent.running && self.agent.awaiting.is_none() {
+                    if s.is_some() && !self.claude_active() {
                         self.right_tab = RightTab::Props;
                     }
                     self.selected = s;
