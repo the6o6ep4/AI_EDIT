@@ -21,7 +21,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y ffmpeg libxkbcommon-x11-0 libasound2-dev libgtk-3-dev libdbus-1-dev pkg-config
       - name: FFmpeg (macOS)
         if: runner.os == 'macOS'
-        run: brew install ffmpeg
+        # Звичайна формула ffmpeg у Homebrew зібрана без drawtext (тексти) і vidstab;
+        # ffmpeg-full має все потрібне, але встановлюється окремо від PATH.
+        run: |
+          brew install ffmpeg-full
+          echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
       - name: FFmpeg (Windows)
         if: runner.os == 'Windows'
         run: choco install ffmpeg -y

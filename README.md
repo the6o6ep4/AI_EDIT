@@ -64,6 +64,8 @@ cargo run --release -p edit-room
 cargo run --release -p edit-room -- path/to/project.erproj
 ```
 
+macOS: став `brew install ffmpeg-full` і додай `$(brew --prefix ffmpeg-full)/bin` у PATH (або вкажи `ER_FFMPEG` / `ER_FFPROBE`): звичайна формула `ffmpeg` зібрана без текстів (drawtext) і стабілізації (vidstab).
+
 Linux: додатково потрібні `libxkbcommon-x11-0`, `libasound2-dev` (звук), `libgtk-3-dev` (діалоги файлів) і Secret Service (GNOME Keyring або KWallet).
 
 Тести (ядро, FFmpeg-інтеграція, цикл агента проти фальшивого API):
