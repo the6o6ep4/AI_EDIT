@@ -4,6 +4,8 @@ version.workspace = true
 edition.workspace = true
 description = "Десктопний відеоредактор з агентом Claude"
 
+build = "build.rs"
+
 [[bin]]
 name = "edit-room"
 path = "src/main.rs"
@@ -24,3 +26,6 @@ keyring = "4"
 directories = "6"
 cpal = "0.18"
 egui-phosphor = "0.15"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

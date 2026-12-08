@@ -15,6 +15,7 @@ AppVersion={#AppVersion}
 AppPublisher=Edit Room
 DefaultDirName={autopf}\Edit Room
 DefaultGroupName=Edit Room
+SetupIconFile=..\app\assets\icon.ico
 UninstallDisplayIcon={app}\edit-room.exe
 OutputDir=..\out
 OutputBaseFilename=EditRoom-Setup-{#AppVersion}
