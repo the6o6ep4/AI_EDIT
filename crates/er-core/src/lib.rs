@@ -7,6 +7,7 @@ pub mod editor;
 pub mod grade;
 pub mod keys;
 pub mod model;
+pub mod interchange;
 pub mod srt;
 pub mod textedit;
 pub mod time;

@@ -265,6 +265,14 @@ impl EditRoomApp {
                         self.show_export = true;
                         ui.close();
                     }
+                    ui.menu_button(format!("{}  Експорт для інших програм", icon::SHARE_NETWORK), |ui| {
+                        for f in [er_core::interchange::Interchange::Fcpxml, er_core::interchange::Interchange::Xmeml, er_core::interchange::Interchange::Edl] {
+                            if ui.button(f.label()).clicked() {
+                                self.export_interchange(f);
+                                ui.close();
+                            }
+                        }
+                    });
                     ui.separator();
                     if ui.button(format!("{}  Імпорт субтитрів SRT…", icon::CLOSED_CAPTIONING)).clicked() {
                         self.import_srt();

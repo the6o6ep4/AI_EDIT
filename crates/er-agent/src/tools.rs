@@ -457,6 +457,24 @@ pub struct CheckArg {
     pub render: Option<bool>,
 }
 
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum InterchangeArg {
+    /// Final Cut Pro, DaVinci Resolve.
+    Fcpxml,
+    /// XML Final Cut Pro 7: Premiere Pro, DaVinci Resolve.
+    Xml,
+    /// EDL CMX3600: одна відеодоріжка, будь-який монтажний стіл.
+    Edl,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ExportInterchangeArg {
+    pub format: InterchangeArg,
+    /// Повний шлях файлу; типово — поруч із першим медіафайлом, з назвою проєкту.
+    pub path: Option<String>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub struct ChromaArg {
     pub clip_id: String,
@@ -734,6 +752,7 @@ pub fn definitions() -> Vec<Value> {
         tool::<RemoveSourceRanges>("remove_source_ranges", "Монтаж за текстом: вирізати відрізки ДЖЕРЕЛА (з транскрипту) з усіх кліпів цього файлу, зі зсувом, синхронно на всіх доріжках."),
         tool::<ReframeArg>("reframe", "Перевести проєкт в інші пропорції (напр. 9:16 для Reels/TikTok) і в кожному відеокліпі тримати головний об'єкт у кадрі."),
         tool::<CheckArg>("check_timeline", "Самоперевірка монтажу: дірки, накладання, дуже короткі кліпи, текст поза відео, відсутні файли; з render=true — чорні кадри, тиша, застиглий кадр і гучність готового рендера."),
+        tool::<ExportInterchangeArg>("export_timeline", "Зберегти монтаж для іншої програми: FCPXML (Final Cut, Resolve), XML (Premiere, Resolve) або EDL. Ефекти й колір не переносяться — інструмент скаже, що саме."),
         tool::<ChromaArg>("chroma_key", "Хромакей: прибрати зелений/синій фон кліпа, щоб під ним було видно нижню доріжку."),
         tool::<BlendModeArg>("set_blend_mode", "Режим накладання відеодоріжки на нижні шари (множення, екран, перекриття тощо)."),
         tool::<StabilizeArg>("stabilize", "Стабілізація тремтячого відео. accurate=true робить аналіз руху (кілька секунд на хвилину відео)."),
@@ -1283,6 +1302,31 @@ async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, Too
                 }
             }
             Ok(ToolResult::text("Перевірив монтаж", v.to_string()))
+        }
+        "export_timeline" => {
+            let a: ExportInterchangeArg = parse(input)?;
+            use er_core::interchange::Interchange;
+            let f = match a.format {
+                InterchangeArg::Fcpxml => Interchange::Fcpxml,
+                InterchangeArg::Xml => Interchange::Xmeml,
+                InterchangeArg::Edl => Interchange::Edl,
+            };
+            let (ex, path) = {
+                let ed = ctx.editor.lock().unwrap();
+                let p = &ed.project;
+                let path = match a.path {
+                    Some(x) => PathBuf::from(x),
+                    None => {
+                        let dir = p.media.first().and_then(|m| std::path::Path::new(&m.path).parent().map(|d| d.to_path_buf())).unwrap_or_else(std::env::temp_dir);
+                        let safe: String = p.name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' }).collect();
+                        dir.join(format!("{}.{}", if safe.trim().is_empty() { "edit" } else { safe.trim() }, f.ext()))
+                    }
+                };
+                (er_core::interchange::export(p, f), path)
+            };
+            std::fs::write(&path, &ex.text).map_err(|e| ToolResult::error(format!("не вдалося записати {}: {e}", path.display())))?;
+            let note = if ex.warnings.is_empty() { String::new() } else { format!(" Не перенесено: {}.", ex.warnings.join("; ")) };
+            Ok(ToolResult::text(format!("Збережено {}", path.display()), format!("Записано {} ({} байт).{note}", path.display(), ex.text.len())))
         }
         "chroma_key" => {
             let a: ChromaArg = parse(input)?;
@@ -1985,6 +2029,21 @@ mod tests {
         let r = execute("check_timeline", &json!({"render": false}), &ctx).await;
         let body = r.content[0]["text"].as_str().unwrap();
         assert!(body.contains("не знайдено на диску"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn exports_timeline_files() {
+        let (ctx, m, v) = setup();
+        execute("add_clip", &json!({"track_id": v, "asset_id": m, "source_start_sec": 1.0, "source_end_sec": 5.0}), &ctx).await;
+        let dir = std::env::temp_dir().join(format!("er-xch-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (f, ext) in [("fcpxml", "fcpxml"), ("xml", "xml"), ("edl", "edl")] {
+            let path = dir.join(format!("t.{ext}"));
+            let r = execute("export_timeline", &json!({"format": f, "path": path}), &ctx).await;
+            assert!(!r.is_error, "{:?}", r.content);
+            assert!(std::fs::read_to_string(&path).unwrap().len() > 100);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

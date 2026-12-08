@@ -164,6 +164,25 @@ impl EditRoomApp {
     }
 }
 
+impl EditRoomApp {
+    /// Зберегти монтаж у FCPXML / XML / EDL і показати, що не перенеслося.
+    pub(super) fn export_interchange(&mut self, f: er_core::interchange::Interchange) {
+        let (ex, name) = {
+            let p = &self.editor.lock().unwrap().project;
+            (er_core::interchange::export(p, f), p.name.clone())
+        };
+        let Some(out) = rfd::FileDialog::new().add_filter(f.ext().to_uppercase(), &[f.ext()]).set_file_name(format!("{name}.{}", f.ext())).save_file() else {
+            return;
+        };
+        if let Err(e) = std::fs::write(&out, &ex.text) {
+            return self.toast(format!("Не вдалося зберегти: {e}"), true);
+        }
+        let mut lines = vec![format!("✓ збережено: {}", out.display())];
+        lines.extend(ex.warnings.iter().map(|w| format!("⚠ {w}")));
+        self.report = Some(Report { title: f.label().to_string(), lines, action: None });
+    }
+}
+
 fn check_report(text: &str) -> Report {
     let v: Value = serde_json::from_str(text).unwrap_or_default();
     let mut lines = vec![];
