@@ -65,7 +65,7 @@ fn hint(ui: &mut egui::Ui, text: &str) {
 }
 
 /// Рядок «назва — повзунок» на всю ширину.
-fn slider_row<N: egui::emath::Numeric>(ui: &mut egui::Ui, label: &str, v: &mut N, range: std::ops::RangeInclusive<N>, suffix: &str) -> egui::Response {
+pub(super) fn slider_row<N: egui::emath::Numeric>(ui: &mut egui::Ui, label: &str, v: &mut N, range: std::ops::RangeInclusive<N>, suffix: &str) -> egui::Response {
     ui.horizontal(|ui| {
         ui.add_sized([86.0, 20.0], egui::Label::new(RichText::new(label).color(theme::TEXT_DIM)).truncate());
         ui.spacing_mut().slider_width = (ui.available_width() - 120.0).max(60.0);
@@ -664,6 +664,18 @@ impl EditRoomApp {
                         cmds.push(Command::SetFraming { clip: id.clone(), framing: Framing::default() });
                     }
                 });
+                let is_video = {
+                    let p = &self.editor.lock().unwrap().project;
+                    p.find_clip(&id).map(|(ti, _)| p.tracks[ti].kind == TrackKind::Video).unwrap_or(false)
+                };
+                if is_video {
+                    ui.add_space(6.0);
+                    section(ui, "КОЛІР", |ui| {
+                        if let Some(g) = self.color_section(ui, &c, &mut cmds) {
+                            live.push((Command::SetGrade { clip: id.clone(), grade: g }, format!("grade:{id}")));
+                        }
+                    });
+                }
                 ui.add_space(6.0);
                 section(ui, "ТРАНСФОРМАЦІЯ І АНІМАЦІЯ", |ui| {
                     self.anim_section(ui, &c, local, inside, true, &mut anim, &mut cmds);
@@ -1085,8 +1097,17 @@ impl EditRoomApp {
 
     pub(super) fn preview_panel(&mut self, ui: &mut egui::Ui) {
         let transport_h = 46.0;
-        let avail = ui.available_size() - Vec2::new(0.0, transport_h);
-        let (area, _) = ui.allocate_exact_size(avail, Sense::hover());
+        let full = ui.available_size() - Vec2::new(0.0, transport_h);
+        let scopes_w = if self.prefs.show_scopes { 270.0f32.min(full.x * 0.4) } else { 0.0 };
+        let avail = full - Vec2::new(scopes_w, 0.0);
+        let (block, block_resp) = ui.allocate_exact_size(full, Sense::click());
+        let area = Rect::from_min_size(block.min, avail);
+        if scopes_w > 0.0 {
+            let sr = Rect::from_min_max(Pos2::new(area.right() + 6.0, block.top() + 4.0), block.max - Vec2::new(4.0, 4.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sr).layout(Layout::top_down(Align::Min)));
+            child.spacing_mut().item_spacing.y = 2.0;
+            self.scopes.ui(&mut child, self.preview.last_frame.as_ref(), self.preview.frame_seq);
+        }
         let aspect = self.preview_aspect;
         let size = if avail.x / avail.y > aspect { Vec2::new(avail.y * aspect, avail.y) } else { Vec2::new(avail.x, avail.x / aspect) };
         let img = Rect::from_center_size(area.center(), size);
@@ -1097,6 +1118,36 @@ impl EditRoomApp {
         let dur = self.editor.lock().unwrap().project.duration();
         if let Some(tex) = &self.preview.texture {
             painter.image(tex.id(), img, uv, Color32::WHITE);
+        }
+        // Вікно вторинної корекції вибраного кліпа — контур поверх прев'ю.
+        let sel_grade = self.selected.as_ref().and_then(|id| self.editor.lock().unwrap().project.clip(id).map(|c| c.grade.clone()));
+        if let Some(wn) = sel_grade.as_ref().and_then(|g| g.secondary).and_then(|s| s.window) {
+            let c = Pos2::new(img.left() + wn.cx * img.width(), img.top() + wn.cy * img.height());
+            let (rx, ry) = (wn.w * 0.5 * img.width(), wn.h * 0.5 * img.height());
+            let pts: Vec<Pos2> = match wn.shape {
+                er_core::WindowShape::Ellipse => (0..64).map(|i| i as f32 / 64.0 * std::f32::consts::TAU).map(|a| c + Vec2::new(a.cos() * rx, a.sin() * ry)).collect(),
+                er_core::WindowShape::Rect => vec![c + Vec2::new(-rx, -ry), c + Vec2::new(rx, -ry), c + Vec2::new(rx, ry), c + Vec2::new(-rx, ry)],
+            };
+            painter.add(egui::Shape::closed_line(pts, Stroke::new(1.5, theme::ACCENT.gamma_multiply(0.9))));
+        }
+        // Піпетка: клік по кадру бере колір для кваліфікатора.
+        if let Some(clip) = self.color_pick.clone() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            if let (true, Some(pos), Some(f)) = (block_resp.clicked(), block_resp.interact_pointer_pos(), self.preview.last_frame.as_ref()) {
+                if img.contains(pos) {
+                    let x = (((pos.x - img.left()) / img.width()) * f.width as f32) as usize;
+                    let y = (((pos.y - img.top()) / img.height()) * f.height as f32) as usize;
+                    let i = (y.min(f.height as usize - 1) * f.width as usize + x.min(f.width as usize - 1)) * 4;
+                    let rgb = [f.rgba[i], f.rgba[i + 1], f.rgba[i + 2]];
+                    if let Some(mut g) = sel_grade.clone().filter(|_| self.selected.as_deref() == Some(clip.as_str())) {
+                        if let Some(q) = g.secondary.as_mut().and_then(|s| s.qualifier.as_mut()) {
+                            q.color = rgb;
+                            self.apply(Command::SetGrade { clip: clip.clone(), grade: g });
+                        }
+                    }
+                    self.color_pick = None;
+                }
+            }
         }
         if dur == Time::ZERO {
             painter.text(img.center() - Vec2::new(0.0, 14.0), egui::Align2::CENTER_CENTER, icon::FILM_STRIP, egui::FontId::proportional(36.0), theme::TEXT_FAINT);
@@ -1152,6 +1203,9 @@ impl EditRoomApp {
                         }
                     }
                 });
+                if toggle_icon(ui, self.prefs.show_scopes, icon::CHART_BAR, "Скопи кольору: гістограма, парейд, хвиля, вектороскоп").clicked() {
+                    self.prefs.show_scopes = !self.prefs.show_scopes;
+                }
                 let on = self.prefs.preview_audio;
                 let tip = match (&self.audio.error, on) {
                     (Some(e), _) => format!("Звук недоступний: {e}"),

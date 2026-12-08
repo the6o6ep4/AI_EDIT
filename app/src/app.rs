@@ -1,5 +1,6 @@
 //! Головне вікно: стан програми, логіка, розкладка. Панелі — у `panels`, вікна — у `windows`.
 
+mod color_ui;
 mod panels;
 mod windows;
 
@@ -43,6 +44,7 @@ pub struct Prefs {
     pub whisper_lang: String,
     pub preview_audio: bool,
     pub transition_secs: f32,
+    pub show_scopes: bool,
 }
 
 impl Default for Prefs {
@@ -60,6 +62,7 @@ impl Default for Prefs {
             whisper_lang: "auto".into(),
             preview_audio: true,
             transition_secs: 0.5,
+            show_scopes: false,
         }
     }
 }
@@ -181,6 +184,9 @@ pub struct EditRoomApp {
     audio_rev: u64,
     /// Перейменування доріжки: (id, нова назва).
     rename_track: Option<(String, String)>,
+    scopes: crate::scopes::Scopes,
+    /// Піпетка кваліфікатора: id кліпа, для якого вибираємо колір з прев'ю.
+    color_pick: Option<String>,
 }
 
 impl EditRoomApp {
@@ -231,6 +237,8 @@ impl EditRoomApp {
             cache: MediaCache::new(),
             audio: AudioPlayer::new(),
             audio_rev: 0,
+            scopes: crate::scopes::Scopes::new(),
+            color_pick: None,
             rename_track: None,
         }
     }

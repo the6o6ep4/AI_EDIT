@@ -2,12 +2,14 @@
 
 pub mod command;
 pub mod editor;
+pub mod grade;
 pub mod keys;
 pub mod model;
 pub mod time;
 
 pub use command::{Command, EditError};
 pub use editor::{Editor, LogEntry};
+pub use grade::{Curves, Grade, Qualifier, Secondary, Wheel, Window, WindowShape, GRADE_PRESETS};
 pub use keys::{Ease, Key, Keyframes, Param, SpeedPoint, Transform, SPEED_PRESETS};
 pub use model::*;
 pub use time::{Time, TICKS_PER_SEC};

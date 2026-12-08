@@ -176,3 +176,57 @@ fn keyframes_render() {
     assert!((secs - 2.0).abs() < 0.1, "{secs}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn color_grade_render() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("er-grade-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let src = make_sample(&dir);
+    let u = EditOrigin::User;
+    let t = Time::from_secs;
+    let mut e = Editor::new(Project::new("grade"));
+    e.project.settings = Settings { width: 320, height: 240, fps_num: 30, fps_den: 1 };
+    let m = e.apply(Command::ImportMedia { asset: probe::probe(&src).unwrap() }, u).unwrap()[0].clone();
+    let v1 = e.project.tracks[0].id.clone();
+    // 0..1 с червоний, 1..2 с синій.
+    let a = e.apply(Command::AddClip { track: v1.clone(), asset: m.clone(), source_in: t(0.0), source_out: t(1.0), start: None }, u).unwrap()[0].clone();
+    let b = e.apply(Command::AddClip { track: v1, asset: m, source_in: t(3.0), source_out: t(4.0), start: None }, u).unwrap()[0].clone();
+    let (w, h) = (160usize, 120usize);
+    let px = |f: &Vec<u8>, x: usize, y: usize| f[(y * w + x) * 4..][..3].to_vec();
+
+    // Колеса + криві + насиченість: gain у мінус — темніше.
+    let mut g = Grade::default();
+    g.gain.master = -0.5;
+    g.curves.master = vec![[0.0, 0.0], [0.5, 0.45], [1.0, 1.0]];
+    g.saturation = 1.2;
+    e.apply(Command::SetGrade { clip: a.clone(), grade: g }, u).unwrap();
+    let f = &render(&e.project, 0.5, 0.05, w, h)[0];
+    assert!(px(f, 80, 60)[0] < 170 && px(f, 80, 60)[0] > 60, "червоний темніший: {:?}", px(f, 80, 60));
+
+    // Кваліфікатор червоного + поворот відтінку: червоне стає зеленуватим, синій кліп не змінюється.
+    let mut g = Grade::default();
+    g.secondary = Some(Secondary { qualifier: Some(Qualifier { color: [255, 0, 0], similarity: 0.3, softness: 0.05 }), window: None, hue: 120.0, saturation: 1.0, brightness: 0.0, show_mask: false });
+    e.apply(Command::SetGrade { clip: a.clone(), grade: g.clone() }, u).unwrap();
+    e.apply(Command::SetGrade { clip: b.clone(), grade: g }, u).unwrap();
+    let f = &render(&e.project, 0.5, 0.05, w, h)[0];
+    assert!(px(f, 80, 60)[1] > 120 && px(f, 80, 60)[0] < 120, "червоний → зелений: {:?}", px(f, 80, 60));
+    let f = &render(&e.project, 1.5, 0.05, w, h)[0];
+    assert!(px(f, 80, 60)[2] > 150 && px(f, 80, 60)[1] < 90, "синій лишився синім: {:?}", px(f, 80, 60));
+
+    // Вікно: яскравість лише в центрі.
+    let mut g = Grade::default();
+    g.secondary = Some(Secondary { qualifier: None, window: Some(Window { feather: 0.05, ..Window::default() }), hue: 0.0, saturation: 1.0, brightness: 1.0, show_mask: false });
+    e.apply(Command::SetGrade { clip: b.clone(), grade: g }, u).unwrap();
+    let frames = render(&e.project, 1.2, 0.3, w, h);
+    assert_eq!(frames.len(), 9);
+    let f = frames.last().unwrap();
+    let (c, k) = (px(f, 80, 60), px(f, 5, 5));
+    assert!(c[0] as i32 + c[1] as i32 > k[0] as i32 + k[1] as i32 + 100, "центр світліший: {c:?} vs {k:?}");
+    // Статистика кадру для агента: синій кліп з освітленим центром.
+    let st = export::color_stats(&export::render_frame(&e.project, t(1.5), 160, 120).unwrap());
+    assert!(st.mean_rgb[2] > st.mean_rgb[0] && st.mean_luma > 0.05, "{st:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

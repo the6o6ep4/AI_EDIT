@@ -1,6 +1,7 @@
 //! Команди редагування. Через них проходить КОЖНА зміна проєкту: кнопки UI,
 //! гарячі клавіші та інструменти агента викликають ті самі команди.
 
+use crate::grade::Grade;
 use crate::keys::{self, Ease, Key, Keyframes, Param, SpeedPoint, Transform};
 use crate::model::*;
 use crate::time::Time;
@@ -103,6 +104,8 @@ pub enum Command {
     /// Крива швидкості (speed ramp). Вміст кліпа лишається тим самим, тривалість
     /// перераховується, наступні кліпи доріжки зсуваються. Порожній список — стала швидкість.
     SetSpeedCurve { clip: String, points: Vec<SpeedPoint> },
+    /// Кольорокорекція кліпа (повністю замінює попередню).
+    SetGrade { clip: String, grade: Grade },
     /// Копія кліпа одразу після нього (або в кінці доріжки, якщо місця немає).
     DuplicateClip { clip: String },
     AddMarker { at: Time, label: String },
@@ -155,6 +158,7 @@ impl Command {
             SetFraming { clip, framing } => format!("Кадрування {clip} ({:?}, x{:.2})", framing.mode, framing.zoom),
             DuplicateClip { clip } => format!("Дубльовано {clip}"),
             SetTransform { clip, .. } => format!("Трансформація {clip}"),
+            SetGrade { clip, .. } => format!("Колір {clip}"),
             SetKey { clip, param, at, value, .. } => format!("Ключ «{}» = {value:.2} на {at} у {clip}", param.label()),
             RemoveKey { clip, param, at } => format!("Прибрано ключ «{}» на {at} у {clip}", param.label()),
             ClearKeys { clip, param } => match param {
@@ -410,6 +414,7 @@ impl Command {
                     transform: Transform::default(),
                     keys: Keyframes::new(),
                     speed_curve: vec![],
+                    grade: Grade::default(),
                 };
                 let t = p.track_mut(track).unwrap();
                 t.clips.push(clip);
@@ -443,6 +448,7 @@ impl Command {
                     transform: Transform::default(),
                     keys: Keyframes::new(),
                     speed_curve: vec![],
+                    grade: Grade::default(),
                 };
                 let t = p.track_mut(track).unwrap();
                 t.clips.push(clip);
@@ -633,6 +639,15 @@ impl Command {
                     return Err(EditError::Invalid("масштаб має бути від 0.1 до 5".into()));
                 }
                 c.framing = Framing { pan_x: framing.pan_x.clamp(-1.0, 1.0), pan_y: framing.pan_y.clamp(-1.0, 1.0), ..*framing };
+                c.origin = origin;
+                vec![clip.clone()]
+            }
+            SetGrade { clip, grade } => {
+                let c = editable(p, clip)?;
+                if matches!(c.kind, ClipKind::Text { .. }) {
+                    return Err(EditError::Invalid("кольорокорекція лише для відео".into()));
+                }
+                c.grade = grade.clamped();
                 c.origin = origin;
                 vec![clip.clone()]
             }

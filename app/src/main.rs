@@ -6,6 +6,7 @@ mod app;
 mod audio;
 mod media_cache;
 mod preview;
+mod scopes;
 mod secrets;
 mod theme;
 mod timeline;

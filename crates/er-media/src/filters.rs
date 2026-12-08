@@ -1,7 +1,7 @@
 //! Фільтри FFmpeg, спільні для прев'ю та експорту: кадрування, ефекти, кольори.
 //! Одні й ті самі рядки фільтрів використовуються в обох місцях, тому прев'ю збігається з результатом.
 
-use er_core::{Clip, Ease, Effect, FitMode, Framing, Key, Param, Time, TransitionKind};
+use er_core::{Clip, Ease, Grade, WindowShape, Effect, FitMode, Framing, Key, Param, Time, TransitionKind};
 
 /// Вписує/заповнює кадр `w`x`h` з урахуванням масштабу і зсуву.
 pub fn framing(f: &Framing, w: u32, h: u32) -> String {
@@ -40,11 +40,106 @@ pub fn effect(e: &Effect, w: u32, h: u32) -> String {
     }
 }
 
-/// Ланцюжок для відеокадрів кліпа (без trim/setpts): кадрування + ефекти.
-/// Кольорові ефекти — на кадрі джерела, потім кадрування (з прозорими полями), потім наїзд.
-pub fn clip_look(framing_: &Framing, effects: &[Effect], w: u32, h: u32) -> String {
+/// Точки кривої для фільтра `curves` ("0/0 0.5/0.6 1/1").
+fn curve_pts(c: &[[f32; 2]]) -> Option<String> {
+    if c.len() < 2 || er_core::grade::is_identity(c) {
+        return None;
+    }
+    Some(c.iter().map(|p| format!("{:.4}/{:.4}", p[0], p[1])).collect::<Vec<_>>().join(" "))
+}
+
+/// Первинна корекція: колеса, насиченість, криві, LUT. Лінійний ланцюжок (починається з коми).
+pub fn grade_primary(g: &Grade) -> String {
+    let mut f = String::new();
+    let mut rgb = vec![];
+    if !g.wheels_default() {
+        let ch = |i: usize| {
+            let (gain, lift, exp) = g.channel(i);
+            format!("'pow(clip((val/maxval)*{gain:.5}+{lift:.5}*(1-val/maxval),0,1),{exp:.5})*maxval'")
+        };
+        rgb.push(format!("lutrgb=r={}:g={}:b={}", ch(0), ch(1), ch(2)));
+    }
+    let c = &g.curves;
+    let curves: Vec<String> = [("master", &c.master), ("r", &c.r), ("g", &c.g), ("b", &c.b)]
+        .iter()
+        .filter_map(|(n, v)| curve_pts(v).map(|p| format!("{n}='{p}'")))
+        .collect();
+    if !curves.is_empty() {
+        rgb.push(format!("curves={}", curves.join(":")));
+    }
+    if let Some(lut) = g.lut.as_ref().filter(|l| !l.is_empty()) {
+        rgb.push(format!("lut3d=file='{}'", escape_path(lut)));
+    }
+    if !rgb.is_empty() {
+        f += &format!(",format=rgba,{},format=yuva420p", rgb.join(","));
+    }
+    if (g.saturation - 1.0).abs() > 0.001 {
+        f += &format!(",hue=s={:.3}", g.saturation);
+    }
+    f
+}
+
+/// Вторинна корекція з маскою. `p` — унікальний префікс міток, `fps` — частота кадрів.
+/// Повертає фрагмент, який вставляється в ланцюжок (містить `;` і власні мітки).
+pub fn grade_secondary(g: &Grade, w: u32, h: u32, fps: &str, p: &str) -> String {
+    let Some(s) = g.secondary.filter(|s| s.qualifier.is_some() || s.window.is_some()) else { return String::new() };
+    let mut out = format!(",split=3[{p}o][{p}c][{p}k];");
+    let mut masks = vec![];
+    if let Some(q) = s.qualifier {
+        out += &format!(
+            "[{p}k]format=rgba,colorkey=color=0x{:02x}{:02x}{:02x}:similarity={:.3}:blend={:.3},alphaextract,negate,format=gray[{p}mq];",
+            q.color[0], q.color[1], q.color[2], q.similarity, q.softness.max(0.001)
+        );
+        masks.push(format!("{p}mq"));
+    } else {
+        out += &format!("[{p}k]nullsink;");
+    }
+    if let Some(wn) = s.window {
+        let d = match wn.shape {
+            WindowShape::Ellipse => format!("hypot((X/W-{:.4})/{:.4},(Y/H-{:.4})/{:.4})", wn.cx, wn.w / 2.0, wn.cy, wn.h / 2.0),
+            WindowShape::Rect => format!("max(abs(X/W-{:.4})/{:.4},abs(Y/H-{:.4})/{:.4})", wn.cx, wn.w / 2.0, wn.cy, wn.h / 2.0),
+        };
+        let f = (wn.feather * 0.5).max(0.002);
+        let inside = format!("clip((1-{d})/{f:.4}+0.5,0,1)");
+        let lum = if wn.invert { format!("255*(1-{inside})") } else { format!("255*{inside}") };
+        // Маска рахується один раз і повторюється для кожного кадру.
+        out += &format!("color=c=black:s={w}x{h}:r={fps}:d=1,format=gray,trim=end_frame=1,geq=lum='{lum}',loop=loop=-1:size=1,setpts=N/FRAME_RATE/TB[{p}mw];");
+        masks.push(format!("{p}mw"));
+    }
+    let mask = if masks.len() == 2 {
+        out += &format!("[{}][{}]blend=all_mode=multiply[{p}m];", masks[0], masks[1]);
+        format!("{p}m")
+    } else {
+        masks[0].clone()
+    };
+    if s.show_mask {
+        out += &format!("[{p}c]nullsink;[{p}o]nullsink;[{mask}]format=yuva420p");
+        return out;
+    }
+    let mut corr = vec![];
+    if s.hue.abs() > 0.01 || (s.saturation - 1.0).abs() > 0.001 {
+        corr.push(format!("hue=h={:.2}:s={:.3}", s.hue, s.saturation));
+    }
+    if s.brightness.abs() > 0.001 {
+        corr.push(format!("eq=brightness={:.3}", s.brightness * 0.5));
+    }
+    if corr.is_empty() {
+        corr.push("null".into());
+    }
+    out += &format!("[{p}c]{}[{p}cc];[{p}cc][{mask}]alphamerge[{p}cm];[{p}o][{p}cm]overlay=format=auto,format=yuva420p", corr.join(","));
+    out
+}
+
+fn escape_path(p: &str) -> String {
+    p.replace('\\', "/").replace(':', "\\:").replace('\'', "\\'")
+}
+
+/// Ланцюжок для відеокадрів кліпа (без trim/setpts): кадрування + ефекти + кольорокорекція.
+/// Кольорові ефекти — на кадрі джерела, потім кадрування (з прозорими полями), колір, наїзд.
+/// `uid` — унікальний префікс міток для вторинної корекції.
+pub fn clip_look(framing_: &Framing, effects: &[Effect], grade: &Grade, w: u32, h: u32, fps: &str, uid: &str) -> String {
     let mut parts: Vec<String> = effects.iter().filter(|e| !matches!(e, Effect::Zoom { .. })).map(|e| effect(e, w, h)).collect();
-    parts.push(framing(framing_, w, h));
+    parts.push(framing(framing_, w, h) + &grade_primary(grade) + &grade_secondary(grade, w, h, fps, uid));
     parts.extend(effects.iter().filter(|e| matches!(e, Effect::Zoom { .. })).map(|e| effect(e, w, h)));
     parts.join(",")
 }

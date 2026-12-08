@@ -194,7 +194,7 @@ fn video_graph(p: &Project, s: &Spec, total: Time, inputs: &mut Inputs, g: &mut 
             } else {
                 format!("'({})/TB'", filters::speed_curve_pts(c, "(T-STARTT)"))
             };
-            let mut chain = format!("[{i}:v]trim=end={},setpts={pts},{}", secs(len), filters::clip_look(&c.framing, &c.effects, w, h));
+            let mut chain = format!("[{i}:v]trim=end={},setpts={pts},{}", secs(len), filters::clip_look(&c.framing, &c.effects, &c.grade, w, h, &fps, &format!("q{tn}_{}_", segs.len())));
             chain += ",format=yuva420p";
             if c.has_transform() {
                 let l = format!("tf{tn}_{}", segs.len());
@@ -602,5 +602,66 @@ mod tests {
         assert_eq!(atempo_chain(1.0), "");
         assert_eq!(atempo_chain(4.0), "atempo=2.0,atempo=2.00000");
         assert_eq!(atempo_chain(0.25), "atempo=0.5,atempo=0.50000");
+    }
+}
+
+/// Один кадр таймлайну (з усіма ефектами й корекцією) як RGBA.
+pub fn render_frame(p: &Project, at: Time, w: u32, h: u32) -> Result<crate::frames::Frame> {
+    let job = preview_video(p, at, Time::from_secs(1.0 / 30.0), w & !1, h & !1, 30.0)?;
+    let out = command(ffmpeg_bin()).args(&job.args).output().context("ffmpeg")?;
+    if !out.status.success() {
+        bail!("{}", String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or(""));
+    }
+    let need = (w & !1) as usize * (h & !1) as usize * 4;
+    if out.stdout.len() < need {
+        bail!("порожній кадр");
+    }
+    Ok(crate::frames::Frame { width: w & !1, height: h & !1, rgba: out.stdout[..need].to_vec() })
+}
+
+/// Статистика кольору кадру для самоперевірки агентом.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ColorStats {
+    /// Середня яскравість 0..1.
+    pub mean_luma: f32,
+    /// Частка пікселів з пересвітом (> 0.98) і провалом у чорне (< 0.02).
+    pub clipped_highlights: f32,
+    pub crushed_shadows: f32,
+    /// Середня насиченість 0..1.
+    pub mean_saturation: f32,
+    /// Середні R, G, B 0..1 (різниця між ними — кольоровий відтінок кадру).
+    pub mean_rgb: [f32; 3],
+    /// Перцентилі яскравості 5% і 95% (динамічний діапазон).
+    pub luma_p5: f32,
+    pub luma_p95: f32,
+}
+
+pub fn color_stats(f: &crate::frames::Frame) -> ColorStats {
+    let mut lumas = vec![];
+    let (mut sat, mut rgb, mut hi, mut lo) = (0.0f64, [0.0f64; 3], 0usize, 0usize);
+    for px in f.rgba.chunks_exact(4) {
+        let (r, g, b) = (px[0] as f32 / 255.0, px[1] as f32 / 255.0, px[2] as f32 / 255.0);
+        let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
+        sat += if mx > 0.0 { ((mx - mn) / mx) as f64 } else { 0.0 };
+        rgb[0] += r as f64;
+        rgb[1] += g as f64;
+        rgb[2] += b as f64;
+        hi += (l > 0.98) as usize;
+        lo += (l < 0.02) as usize;
+        lumas.push(l);
+    }
+    let n = lumas.len().max(1) as f64;
+    lumas.sort_by(|a, b| a.total_cmp(b));
+    let pct = |q: f64| lumas.get(((lumas.len() as f64 - 1.0) * q) as usize).copied().unwrap_or(0.0);
+    let r3 = |v: f64| ((v * 1000.0).round() / 1000.0) as f32;
+    ColorStats {
+        mean_luma: r3(lumas.iter().map(|v| *v as f64).sum::<f64>() / n),
+        clipped_highlights: r3(hi as f64 / n),
+        crushed_shadows: r3(lo as f64 / n),
+        mean_saturation: r3(sat / n),
+        mean_rgb: [r3(rgb[0] / n), r3(rgb[1] / n), r3(rgb[2] / n)],
+        luma_p5: r3(pct(0.05) as f64),
+        luma_p95: r3(pct(0.95) as f64),
     }
 }

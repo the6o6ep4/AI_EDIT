@@ -51,6 +51,9 @@ pub struct Preview {
     last_key: Option<(u64, i64)>,
     play: Option<Playback>,
     pub texture: Option<egui::TextureHandle>,
+    /// Останній показаний кадр (для скопів) і його номер.
+    pub last_frame: Option<Frame>,
+    pub frame_seq: u64,
     pub error: Arc<Mutex<Option<String>>>,
 }
 
@@ -62,7 +65,9 @@ impl Preview {
         let error = Arc::new(Mutex::new(None));
         let (l2, c2, e2) = (latest.clone(), ctx.clone(), error.clone());
         std::thread::Builder::new().name("preview-scrub".into()).spawn(move || scrub_worker(rx, l2, c2, e2, size)).unwrap();
-        Preview { ctx, size, tx, latest, seq: 0, shown_seq: 0, last_key: None, play: None, texture: None, error }
+        Preview { ctx, size, tx, latest, seq: 0, shown_seq: 0, last_key: None, play: None, texture: None,
+            last_frame: None,
+            frame_seq: 0, error }
     }
 
     /// Кадр під плейхедом на паузі. `rev` — ревізія проєкту (зміни => перерендер).
@@ -148,6 +153,8 @@ impl Preview {
                 Some(t) => t.set(img, egui::TextureOptions::LINEAR),
                 None => self.texture = Some(self.ctx.load_texture("preview", img, egui::TextureOptions::LINEAR)),
             }
+            self.last_frame = Some(f);
+            self.frame_seq += 1;
         }
     }
 }

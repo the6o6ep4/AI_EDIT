@@ -265,6 +265,85 @@ pub struct SetSpeedCurveArg {
     pub points: Option<Vec<SpeedPointArg>>,
 }
 
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+pub struct WheelArg {
+    /// Зсув відтінку: точка в колі радіуса 1. Напрям: 0° (x=1) — червоний, 120° — зелений, 240° — синій;
+    /// x=-1 — бірюзовий. Розумні значення до 0.5.
+    pub x: f32,
+    pub y: f32,
+    /// Яскравість -1..1 (для тіней/півтонів/світел окремо).
+    pub master: f32,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum LookArg {
+    TealOrange,
+    Film,
+    Cold,
+    Warm,
+    Noir,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetColorGrade {
+    pub clip_id: String,
+    /// Почати з готового образу (інші поля застосовуються поверх).
+    pub look: Option<LookArg>,
+    /// Скинути корекцію перед застосуванням.
+    pub reset: Option<bool>,
+    /// Тіні (lift).
+    pub shadows: Option<WheelArg>,
+    /// Півтони (gamma).
+    pub midtones: Option<WheelArg>,
+    /// Світла (gain).
+    pub highlights: Option<WheelArg>,
+    /// Множник насиченості 0..2 (1 — без змін).
+    pub saturation: Option<f32>,
+    /// Крива яскравості: точки [вхід, вихід] 0..1, напр. [[0,0],[0.25,0.2],[0.75,0.8],[1,1]] — S-крива контрасту.
+    pub luma_curve: Option<Vec<[f32; 2]>>,
+    /// Шлях до .cube LUT на диску ("" — прибрати).
+    pub lut_path: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct WindowArg {
+    pub shape: Option<String>,
+    /// Центр і розмір у частках кадру (0..1).
+    pub cx: f32,
+    pub cy: f32,
+    pub w: f32,
+    pub h: f32,
+    /// М'якість краю 0..1.
+    pub feather: Option<f32>,
+    /// true — корекція ПОЗА вікном (напр. затемнити краї).
+    pub invert: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct SetSecondary {
+    pub clip_id: String,
+    /// Прибрати вторинну корекцію.
+    pub remove: Option<bool>,
+    /// Вибір за кольором [r, g, b] 0..255 (напр. колір неба чи шкіри).
+    pub color: Option<[u8; 3]>,
+    /// Схожість кольору 0.01..1 (типово 0.25).
+    pub similarity: Option<f32>,
+    pub window: Option<WindowArg>,
+    /// Зсув відтінку в градусах.
+    pub hue_shift: Option<f32>,
+    /// Множник насиченості 0..2.
+    pub saturation: Option<f32>,
+    /// Яскравість -1..1.
+    pub brightness: Option<f32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct ColorStatsArg {
+    /// Моменти на таймлайні (до 6).
+    pub times_sec: Vec<f64>,
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub struct ClipArg {
     pub clip_id: String,
@@ -438,6 +517,9 @@ pub fn definitions() -> Vec<Value> {
         tool::<SetTransformArg>("set_transform", "Позиція, масштаб і поворот кліпа в кадрі (картинка в картинці, наближення). Задані поля змінюються, інші лишаються."),
         tool::<SetKeyframes>("set_keyframes", "Анімація параметра ключовими кадрами: рух, наїзд, поворот, поява/зникнення, зміна гучності (напр. приглушити музику під голос). Час ключів — на таймлайні."),
         tool::<SetSpeedCurveArg>("set_speed_curve", "Плавна зміна швидкості всередині кліпа (speed ramp). Вміст той самий, тривалість кліпа змінюється, наступні кліпи доріжки зсуваються."),
+        tool::<SetColorGrade>("set_color_grade", "Кольорокорекція кліпа: образ (look), колеса тіней/півтонів/світел, насиченість, крива яскравості, LUT."),
+        tool::<SetSecondary>("set_secondary_correction", "Вторинна корекція: змінити лише вибраний колір (кваліфікатор) і/або область кадру (вікно-маска), напр. освітлити обличчя, зробити небо синішим, затемнити краї."),
+        tool::<ColorStatsArg>("color_stats", "Виміряти колір готового кадру таймлайну (після корекції): середня яскравість, пересвіти, провали, насиченість, середній RGB. Для самоперевірки й вирівнювання кліпів між собою."),
         tool::<ClipArg>("duplicate_clip", "Зробити копію кліпа одразу після нього (або в кінці доріжки)."),
         tool::<AddTransition>("add_transition", "Поставити перехід на початку кліпа (kind=none прибирає перехід)."),
         tool::<ApplyEffect>("apply_effect", "Додати ефект до кліпа або прибрати всі (clear_all)."),
@@ -708,6 +790,96 @@ async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, Too
             };
             edit(ctx, Command::SetSpeedCurve { clip: a.clip_id, points })
         }
+        "set_color_grade" => {
+            let a: SetColorGrade = parse(input)?;
+            let cur = ctx.editor.lock().unwrap().project.clip(&a.clip_id).map(|c| c.grade.clone()).ok_or_else(|| ToolResult::error(format!("немає кліпа {}", a.clip_id)))?;
+            let mut g = if a.reset.unwrap_or(false) { Grade::default() } else { cur };
+            if let Some(l) = a.look {
+                let key = match l {
+                    LookArg::TealOrange => "teal_orange",
+                    LookArg::Film => "film",
+                    LookArg::Cold => "cold",
+                    LookArg::Warm => "warm",
+                    LookArg::Noir => "noir",
+                };
+                let pg = er_core::grade::grade_preset(key).unwrap_or_default();
+                g = Grade { lut: g.lut.clone(), secondary: g.secondary, ..pg };
+            }
+            let wh = |w: WheelArg| Wheel { x: w.x, y: w.y, master: w.master };
+            if let Some(w) = a.shadows {
+                g.lift = wh(w);
+            }
+            if let Some(w) = a.midtones {
+                g.gamma = wh(w);
+            }
+            if let Some(w) = a.highlights {
+                g.gain = wh(w);
+            }
+            if let Some(s) = a.saturation {
+                g.saturation = s;
+            }
+            if let Some(c) = a.luma_curve {
+                g.curves.master = c;
+            }
+            if let Some(l) = a.lut_path {
+                if !l.is_empty() && !std::path::Path::new(&l).exists() {
+                    return Err(ToolResult::error(format!("файл LUT не знайдено: {l}")));
+                }
+                g.lut = (!l.is_empty()).then_some(l);
+            }
+            edit(ctx, Command::SetGrade { clip: a.clip_id, grade: g })
+        }
+        "set_secondary_correction" => {
+            let a: SetSecondary = parse(input)?;
+            let mut g = ctx.editor.lock().unwrap().project.clip(&a.clip_id).map(|c| c.grade.clone()).ok_or_else(|| ToolResult::error(format!("немає кліпа {}", a.clip_id)))?;
+            if a.remove.unwrap_or(false) {
+                g.secondary = None;
+            } else {
+                let mut s = g.secondary.unwrap_or(Secondary { qualifier: None, window: None, hue: 0.0, saturation: 1.0, brightness: 0.0, show_mask: false });
+                if let Some(color) = a.color {
+                    s.qualifier = Some(Qualifier { color, similarity: a.similarity.unwrap_or(0.25), softness: 0.1 });
+                }
+                if let Some(w) = a.window {
+                    s.window = Some(Window {
+                        shape: if w.shape.as_deref() == Some("rect") { WindowShape::Rect } else { WindowShape::Ellipse },
+                        cx: w.cx,
+                        cy: w.cy,
+                        w: w.w,
+                        h: w.h,
+                        feather: w.feather.unwrap_or(0.3),
+                        invert: w.invert.unwrap_or(false),
+                    });
+                }
+                if s.qualifier.is_none() && s.window.is_none() {
+                    return Err(ToolResult::error("потрібен color або window"));
+                }
+                s.hue = a.hue_shift.unwrap_or(s.hue);
+                s.saturation = a.saturation.unwrap_or(s.saturation);
+                s.brightness = a.brightness.unwrap_or(s.brightness);
+                s.show_mask = false;
+                g.secondary = Some(s);
+            }
+            edit(ctx, Command::SetGrade { clip: a.clip_id, grade: g })
+        }
+        "color_stats" => {
+            let a: ColorStatsArg = parse(input)?;
+            let p = ctx.editor.lock().unwrap().project.clone();
+            let (w, h) = (256u32, ((256.0 * p.settings.height as f64 / p.settings.width as f64) as u32).max(16));
+            let times: Vec<f64> = a.times_sec.into_iter().take(6).collect();
+            let res = tokio::task::spawn_blocking(move || {
+                times.into_iter().map(|s| (s, er_media::export::render_frame(&p, Time::from_secs(s), w, h).map(|f| er_media::export::color_stats(&f)))).collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|e| ToolResult::error(e.to_string()))?;
+            let out: Vec<Value> = res
+                .into_iter()
+                .map(|(s, r)| match r {
+                    Ok(st) => json!({"time_sec": s, "stats": st}),
+                    Err(e) => json!({"time_sec": s, "error": e.to_string()}),
+                })
+                .collect();
+            Ok(ToolResult { content: vec![json!({"type":"text","text": serde_json::to_string(&out).unwrap()})], is_error: false, summary: "Виміряно колір кадрів".into(), changed: vec![], control: None })
+        }
         "duplicate_clip" => {
             let a: ClipArg = parse(input)?;
             edit(ctx, Command::DuplicateClip { clip: a.clip_id })
@@ -920,6 +1092,9 @@ pub fn timeline_json(p: &Project, s: Time, e: Time) -> Value {
                     }
                     if !c.transform.is_default() {
                         v["transform"] = json!(c.transform);
+                    }
+                    if !c.grade.is_default() {
+                        v["color_grade"] = json!(c.grade);
                     }
                     if !c.keys.is_empty() {
                         // Ключі в часі таймлайну.

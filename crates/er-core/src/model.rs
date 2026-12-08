@@ -1,5 +1,6 @@
 //! Модель проєкту: медіа, доріжки, кліпи. Серіалізується в JSON (`*.erproj`).
 
+use crate::grade::Grade;
 use crate::keys::{Keyframes, SpeedPoint, Transform};
 use crate::time::Time;
 use serde::{Deserialize, Serialize};
@@ -197,6 +198,9 @@ pub struct Clip {
     /// Крива швидкості (порожня — стала швидкість `speed`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub speed_curve: Vec<SpeedPoint>,
+    /// Кольорокорекція.
+    #[serde(default, skip_serializing_if = "Grade::is_default")]
+    pub grade: Grade,
 }
 
 impl Clip {
