@@ -1,6 +1,7 @@
 //! Головне вікно: стан програми, логіка, розкладка. Панелі — у `panels`, вікна — у `windows`.
 
 mod color_ui;
+mod mixer;
 mod panels;
 mod windows;
 
@@ -187,6 +188,8 @@ pub struct EditRoomApp {
     scopes: crate::scopes::Scopes,
     /// Піпетка кваліфікатора: id кліпа, для якого вибираємо колір з прев'ю.
     color_pick: Option<String>,
+    show_mixer: bool,
+    meter_disp: [f32; 2],
 }
 
 impl EditRoomApp {
@@ -196,11 +199,7 @@ impl EditRoomApp {
         let (jobs_tx, jobs_rx) = channel();
         // Аргумент командного рядка: файл проєкту *.erproj.
         let arg_path = std::env::args().nth(1).map(PathBuf::from).filter(|p| p.extension().map(|e| e == "erproj").unwrap_or(false));
-        let project = arg_path
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|s| Project::from_json(&s).ok())
-            .unwrap_or_else(|| Project::new("Новий проєкт"));
+        let project = arg_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()).and_then(|s| Project::from_json(&s).ok()).unwrap_or_else(|| Project::new("Новий проєкт"));
         let aspect = project.settings.width as f32 / project.settings.height as f32;
         let api_key = secrets::load_key();
         EditRoomApp {
@@ -239,6 +238,8 @@ impl EditRoomApp {
             audio_rev: 0,
             scopes: crate::scopes::Scopes::new(),
             color_pick: None,
+            show_mixer: false,
+            meter_disp: [0.0; 2],
             rename_track: None,
         }
     }
@@ -299,7 +300,9 @@ impl EditRoomApp {
             let kind = if a.has_video { TrackKind::Video } else { TrackKind::Audio };
             (track.or_else(|| p.tracks.iter().find(|t| t.kind == kind).map(|t| t.id.clone())), a.duration)
         };
-        let Some(track) = track else { return self.toast("Немає відповідної доріжки", true) };
+        let Some(track) = track else {
+            return self.toast("Немає відповідної доріжки", true);
+        };
         let r = self.editor.lock().unwrap().apply(Command::AddClip { track: track.clone(), asset: asset.into(), source_in: Time::ZERO, source_out: dur, start: at }, EditOrigin::User);
         match r {
             Ok(ids) => {
@@ -381,9 +384,7 @@ impl EditRoomApp {
     }
 
     fn pick_import(&mut self, ctx: &egui::Context) {
-        if let Some(files) = rfd::FileDialog::new()
-            .add_filter("Медіа", &["mp4", "mov", "mkv", "webm", "avi", "m4v", "mp3", "wav", "m4a", "aac", "flac", "ogg", "png", "jpg", "jpeg"])
-            .pick_files()
+        if let Some(files) = rfd::FileDialog::new().add_filter("Медіа", &["mp4", "mov", "mkv", "webm", "avi", "m4v", "mp3", "wav", "m4a", "aac", "flac", "ogg", "png", "jpg", "jpeg"]).pick_files()
         {
             self.import_files(files, ctx);
         }
@@ -407,7 +408,9 @@ impl EditRoomApp {
     }
 
     fn open(&mut self) {
-        let Some(path) = rfd::FileDialog::new().add_filter("Проєкт", &["erproj"]).pick_file() else { return };
+        let Some(path) = rfd::FileDialog::new().add_filter("Проєкт", &["erproj"]).pick_file() else {
+            return;
+        };
         match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| Project::from_json(&s).map_err(|e| e.to_string())) {
             Ok(p) => {
                 *self.editor.lock().unwrap() = Editor::new(p);
@@ -422,7 +425,9 @@ impl EditRoomApp {
     }
 
     fn start_export(&mut self, ctx: &egui::Context) {
-        let Some(out) = rfd::FileDialog::new().add_filter("MP4", &["mp4"]).set_file_name("export.mp4").save_file() else { return };
+        let Some(out) = rfd::FileDialog::new().add_filter("MP4", &["mp4"]).set_file_name("export.mp4").save_file() else {
+            return;
+        };
         let project = self.editor.lock().unwrap().project.clone();
         let opts = er_media::export::ExportOptions {
             codec: if self.export_codec_h265 { er_media::export::Codec::H265 } else { er_media::export::Codec::H264 },
@@ -580,8 +585,8 @@ impl EditRoomApp {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        use egui::{Key, Modifiers};
         use crate::timeline::Tool;
+        use egui::{Key, Modifiers};
         for (k, t) in [(Key::V, Tool::Select), (Key::C, Tool::Razor), (Key::B, Tool::Ripple), (Key::N, Tool::Roll), (Key::Y, Tool::Slip), (Key::U, Tool::Slide), (Key::R, Tool::Stretch)] {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k)) {
                 self.timeline.tool = t;
@@ -794,9 +799,7 @@ impl eframe::App for EditRoomApp {
             self.toast(format!("Прев'ю: {e}"), true);
         }
 
-        egui::Panel::top("topbar")
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(12, 8)))
-            .show(ui, |ui| self.top_bar(ui));
+        egui::Panel::top("topbar").frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::symmetric(12, 8))).show(ui, |ui| self.top_bar(ui));
         egui::Panel::left("left")
             .resizable(true)
             .default_size(300.0)
@@ -815,12 +818,11 @@ impl eframe::App for EditRoomApp {
             .size_range(180.0..=640.0)
             .frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(0, 0)))
             .show(ui, |ui| self.timeline_panel(ui));
-        egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::same(12)))
-            .show(ui, |ui| self.preview_panel(ui));
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::BG).inner_margin(egui::Margin::same(12))).show(ui, |ui| self.preview_panel(ui));
 
         self.settings_window(&ctx);
         self.export_window(&ctx);
+        self.mixer_window(&ctx);
         self.rename_window(&ctx);
     }
 

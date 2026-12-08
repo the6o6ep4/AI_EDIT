@@ -112,25 +112,71 @@ impl Default for TimelineState {
 pub enum Action {
     Seek(Time),
     Select(Option<String>),
-    Move { clip: String, track: Option<String>, start: Time },
-    Trim { clip: String, start: Option<Time>, end: Option<Time> },
-    Drop { asset: String, track: String, at: Time },
+    Move {
+        clip: String,
+        track: Option<String>,
+        start: Time,
+    },
+    Trim {
+        clip: String,
+        start: Option<Time>,
+        end: Option<Time>,
+    },
+    Drop {
+        asset: String,
+        track: String,
+        at: Time,
+    },
     Split(String),
     Duplicate(String),
     Delete(String),
     Lock(String, bool),
-    SplitAt { clip: String, at: Time },
-    Ripple { clip: String, start: Option<Time>, end: Option<Time> },
-    Roll { clip: String, at: Time },
-    Slip { clip: String, delta: Time },
-    Slide { clip: String, delta: Time },
-    Stretch { clip: String, start: Option<Time>, end: Option<Time> },
+    SplitAt {
+        clip: String,
+        at: Time,
+    },
+    Ripple {
+        clip: String,
+        start: Option<Time>,
+        end: Option<Time>,
+    },
+    Roll {
+        clip: String,
+        at: Time,
+    },
+    Slip {
+        clip: String,
+        delta: Time,
+    },
+    Slide {
+        clip: String,
+        delta: Time,
+    },
+    Stretch {
+        clip: String,
+        start: Option<Time>,
+        end: Option<Time>,
+    },
     /// Перенести кліп на нову доріжку (відпущено нижче за всі доріжки).
-    MoveToNewTrack { clip: String, start: Time },
-    DropNewTrack { asset: String, at: Time },
-    TrackState { track: String, muted: Option<bool>, hidden: Option<bool>, locked: Option<bool> },
+    MoveToNewTrack {
+        clip: String,
+        start: Time,
+    },
+    DropNewTrack {
+        asset: String,
+        at: Time,
+    },
+    TrackState {
+        track: String,
+        muted: Option<bool>,
+        hidden: Option<bool>,
+        locked: Option<bool>,
+    },
     RenameTrack(String),
-    MoveTrack { track: String, index: usize },
+    MoveTrack {
+        track: String,
+        index: usize,
+    },
     RemoveTrack(String),
     AddTrack(TrackKind),
 }
@@ -186,12 +232,7 @@ impl TimelineState {
         if !self.snap {
             return None;
         }
-        targets
-            .iter()
-            .map(|x| (*x, ((x.secs() - t.secs()) as f32 * self.zoom).abs()))
-            .filter(|(_, d)| *d < SNAP_PX)
-            .min_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(x, _)| x)
+        targets.iter().map(|x| (*x, ((x.secs() - t.secs()) as f32 * self.zoom).abs())).filter(|(_, d)| *d < SNAP_PX).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(x, _)| x)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -325,7 +366,9 @@ impl TimelineState {
                     ui.close();
                 }
                 ui.separator();
-                for (kind, g, l) in [(TrackKind::Video, icon::FILM_STRIP, "Нова відеодоріжка"), (TrackKind::Audio, icon::MUSIC_NOTES, "Нова аудіодоріжка"), (TrackKind::Text, icon::TEXT_T, "Нова текстова доріжка")] {
+                for (kind, g, l) in
+                    [(TrackKind::Video, icon::FILM_STRIP, "Нова відеодоріжка"), (TrackKind::Audio, icon::MUSIC_NOTES, "Нова аудіодоріжка"), (TrackKind::Text, icon::TEXT_T, "Нова текстова доріжка")]
+                {
                     if ui.button(format!("{g}  {l}")).clicked() {
                         actions.push(Action::AddTrack(kind));
                         ui.close();
@@ -345,7 +388,13 @@ impl TimelineState {
             {
                 let b = Rect::from_min_size(Pos2::new(bx, by), Vec2::splat(20.0));
                 let r = ui.interact(b, ui.scope_id().with(("lock", &tr.id)), Sense::click());
-                let col = if r.hovered() { Color32::WHITE } else if tr.locked { theme::ACCENT } else { theme::TEXT_FAINT };
+                let col = if r.hovered() {
+                    Color32::WHITE
+                } else if tr.locked {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT_FAINT
+                };
                 painter.text(b.center(), Align2::CENTER_CENTER, if tr.locked { icon::LOCK } else { icon::LOCK_OPEN }, FontId::proportional(14.0), col);
                 if r.on_hover_text(if tr.locked { "Розблокувати доріжку" } else { "Заблокувати доріжку від змін" }).clicked() {
                     actions.push(Action::TrackState { track: tr.id.clone(), muted: None, hidden: None, locked: Some(!tr.locked) });
@@ -355,7 +404,13 @@ impl TimelineState {
             if tr.kind != TrackKind::Audio {
                 let b = Rect::from_min_size(Pos2::new(bx, by), Vec2::splat(20.0));
                 let r = ui.interact(b, ui.scope_id().with(("hide", &tr.id)), Sense::click());
-                let col = if r.hovered() { Color32::WHITE } else if tr.hidden { theme::ACCENT } else { theme::TEXT_DIM };
+                let col = if r.hovered() {
+                    Color32::WHITE
+                } else if tr.hidden {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT_DIM
+                };
                 painter.text(b.center(), Align2::CENTER_CENTER, if tr.hidden { icon::EYE_SLASH } else { icon::EYE }, FontId::proportional(15.0), col);
                 if r.on_hover_text(if tr.hidden { "Показати доріжку" } else { "Сховати доріжку" }).clicked() {
                     actions.push(Action::TrackState { track: tr.id.clone(), muted: None, hidden: Some(!tr.hidden), locked: None });
@@ -365,7 +420,13 @@ impl TimelineState {
             if tr.kind != TrackKind::Text {
                 let b = Rect::from_min_size(Pos2::new(bx, by), Vec2::splat(20.0));
                 let r = ui.interact(b, ui.scope_id().with(("mute", &tr.id)), Sense::click());
-                let col = if r.hovered() { Color32::WHITE } else if tr.muted { theme::ACCENT } else { theme::TEXT_DIM };
+                let col = if r.hovered() {
+                    Color32::WHITE
+                } else if tr.muted {
+                    theme::ACCENT
+                } else {
+                    theme::TEXT_DIM
+                };
                 painter.text(b.center(), Align2::CENTER_CENTER, if tr.muted { icon::SPEAKER_X } else { icon::SPEAKER_HIGH }, FontId::proportional(15.0), col);
                 if r.on_hover_text(if tr.muted { "Увімкнути звук" } else { "Вимкнути звук доріжки" }).clicked() {
                     actions.push(Action::TrackState { track: tr.id.clone(), muted: Some(!tr.muted), hidden: None, locked: None });
@@ -529,7 +590,13 @@ impl TimelineState {
         if dragging_something {
             let hot = pointer.map(|pp| pp.y > new_zone.top()).unwrap_or(false);
             painter.rect_stroke(new_zone, CornerRadius::same(6), Stroke::new(1.0, if hot { theme::ACCENT } else { theme::BORDER }), StrokeKind::Inside);
-            painter.text(new_zone.center(), Align2::CENTER_CENTER, format!("{}  Відпусти тут — буде нова доріжка", icon::PLUS), FontId::proportional(12.0), if hot { theme::ACCENT } else { theme::TEXT_FAINT });
+            painter.text(
+                new_zone.center(),
+                Align2::CENTER_CENTER,
+                format!("{}  Відпусти тут — буде нова доріжка", icon::PLUS),
+                FontId::proportional(12.0),
+                if hot { theme::ACCENT } else { theme::TEXT_FAINT },
+            );
         }
 
         // Завершення перетягування -> команда.
@@ -626,7 +693,13 @@ impl TimelineState {
         let px = self.x_of(playhead, left);
         if px >= left && px <= rect.right() {
             painter.line_segment([Pos2::new(px, ruler.top()), Pos2::new(px, rect.bottom())], Stroke::new(1.5, theme::ACCENT));
-            let head = vec![Pos2::new(px - 6.0, ruler.top()), Pos2::new(px + 6.0, ruler.top()), Pos2::new(px + 6.0, ruler.top() + 8.0), Pos2::new(px, ruler.top() + 14.0), Pos2::new(px - 6.0, ruler.top() + 8.0)];
+            let head = vec![
+                Pos2::new(px - 6.0, ruler.top()),
+                Pos2::new(px + 6.0, ruler.top()),
+                Pos2::new(px + 6.0, ruler.top() + 8.0),
+                Pos2::new(px, ruler.top() + 14.0),
+                Pos2::new(px - 6.0, ruler.top() + 8.0),
+            ];
             painter.add(Shape::convex_polygon(head, theme::ACCENT, Stroke::NONE));
         }
         if !self.flashes.is_empty() {
@@ -763,11 +836,7 @@ impl TimelineState {
         for (len, at_start) in [(c.fade_in, true), (c.fade_out, false)] {
             if len > Time::ZERO {
                 let w = (len.secs() as f32 * self.zoom).min(r.width());
-                let tri = if at_start {
-                    vec![r.left_top(), Pos2::new(r.left() + w, r.top()), r.left_bottom()]
-                } else {
-                    vec![Pos2::new(r.right() - w, r.top()), r.right_top(), r.right_bottom()]
-                };
+                let tri = if at_start { vec![r.left_top(), Pos2::new(r.left() + w, r.top()), r.left_bottom()] } else { vec![Pos2::new(r.right() - w, r.top()), r.right_top(), r.right_bottom()] };
                 painter.add(Shape::convex_polygon(tri, Color32::from_black_alpha(90), Stroke::new(1.0, Color32::from_white_alpha(60))));
             }
         }

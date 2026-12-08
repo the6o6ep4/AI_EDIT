@@ -65,9 +65,7 @@ impl Preview {
         let error = Arc::new(Mutex::new(None));
         let (l2, c2, e2) = (latest.clone(), ctx.clone(), error.clone());
         std::thread::Builder::new().name("preview-scrub".into()).spawn(move || scrub_worker(rx, l2, c2, e2, size)).unwrap();
-        Preview { ctx, size, tx, latest, seq: 0, shown_seq: 0, last_key: None, play: None, texture: None,
-            last_frame: None,
-            frame_seq: 0, error }
+        Preview { ctx, size, tx, latest, seq: 0, shown_seq: 0, last_key: None, play: None, texture: None, last_frame: None, frame_seq: 0, error }
     }
 
     /// Кадр під плейхедом на паузі. `rev` — ревізія проєкту (зміни => перерендер).
@@ -170,12 +168,7 @@ fn size_for(aspect: f32) -> (u32, u32) {
 
 fn spawn_job(p: &Project, from: Time, len: Time, (w, h): (u32, u32)) -> Result<(Child, usize, er_media::export::PreviewJob), String> {
     let job = er_media::export::preview_video(p, from, len, w, h, FPS).map_err(|e| format!("{e:#}"))?;
-    let child = er_media::command(er_media::ffmpeg_bin())
-        .args(&job.args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("не вдалося запустити ffmpeg: {e}"))?;
+    let child = er_media::command(er_media::ffmpeg_bin()).args(&job.args).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("не вдалося запустити ffmpeg: {e}"))?;
     let n = job.frames;
     Ok((child, n, job))
 }

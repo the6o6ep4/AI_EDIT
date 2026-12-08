@@ -1,7 +1,7 @@
 //! Віджети кольорокорекції: колеса, криві, вторинна корекція.
 
-use super::*;
 use super::panels::slider_row;
+use super::*;
 use crate::theme::{self, icon};
 use egui::{Color32, CornerRadius, Pos2, RichText, Sense, Stroke, Vec2};
 use er_core::{Curves, Grade, Qualifier, Secondary, Wheel, Window, WindowShape};
@@ -327,7 +327,8 @@ impl EditRoomApp {
             if !c.grade.is_default() && ui.small_button(format!("{} Скинути колір", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
                 cmds.push(Command::SetGrade { clip: c.id.clone(), grade: Grade::default() });
             }
-            if !c.grade.is_default() && ui.small_button(format!("{} На всю доріжку", icon::COPY)).on_hover_text("Скопіювати корекцію на всі відеокліпи цієї доріжки").clicked() {
+            if !c.grade.is_default() && ui.small_button(format!("{} На всю доріжку", icon::COPY)).on_hover_text("Скопіювати корекцію на всі відеокліпи цієї доріжки").clicked()
+            {
                 let p = &self.editor.lock().unwrap().project;
                 if let Some((ti, _)) = p.find_clip(&c.id) {
                     for o in p.tracks[ti].clips.iter().filter(|o| o.id != c.id && matches!(o.kind, ClipKind::Media { .. })) {

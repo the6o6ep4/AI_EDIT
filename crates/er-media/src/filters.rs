@@ -1,7 +1,7 @@
 //! Фільтри FFmpeg, спільні для прев'ю та експорту: кадрування, ефекти, кольори.
 //! Одні й ті самі рядки фільтрів використовуються в обох місцях, тому прев'ю збігається з результатом.
 
-use er_core::{Clip, Ease, Grade, WindowShape, Effect, FitMode, Framing, Key, Param, Time, TransitionKind};
+use er_core::{AudioFx, Clip, Ease, Grade, WindowShape, Effect, FitMode, Framing, Key, Param, Time, TransitionKind};
 
 /// Вписує/заповнює кадр `w`x`h` з урахуванням масштабу і зсуву.
 pub fn framing(f: &Framing, w: u32, h: u32) -> String {
@@ -215,6 +215,39 @@ pub fn speed_curve_pts(c: &Clip, var: &str) -> String {
         e = format!("if(lt({var},{sb:.6}),{u},{e})");
     }
     e
+}
+
+/// Звукові ефекти кліпа: шумозаглушення, EQ, компресор (ланцюжок, що починається з коми).
+pub fn audio_fx(fx: &AudioFx) -> String {
+    let mut f = String::new();
+    if let Some(d) = fx.denoise.filter(|d| *d > 0.001) {
+        f += &format!(",afftdn=nr={:.1}:nf=-35:tn=1", 6.0 + d * 30.0);
+    }
+    if let Some(e) = fx.eq {
+        if e.low_cut {
+            f += ",highpass=f=80:poles=2";
+        }
+        if e.low_db.abs() > 0.05 {
+            f += &format!(",lowshelf=f=120:g={:.2}", e.low_db);
+        }
+        if e.mid_db.abs() > 0.05 {
+            f += &format!(",equalizer=f={:.0}:t=q:w=1.0:g={:.2}", e.mid_hz, e.mid_db);
+        }
+        if e.high_db.abs() > 0.05 {
+            f += &format!(",highshelf=f=6000:g={:.2}", e.high_db);
+        }
+    }
+    if let Some(c) = fx.compressor {
+        f += &format!(
+            ",acompressor=threshold={:.5}:ratio={:.2}:attack={:.1}:release={:.1}:makeup={:.4}",
+            er_core::audio::db_to_lin(c.threshold_db).max(0.000976563),
+            c.ratio,
+            c.attack_ms,
+            c.release_ms,
+            er_core::audio::db_to_lin(c.makeup_db)
+        );
+    }
+    f
 }
 
 pub fn secs(t: Time) -> String {

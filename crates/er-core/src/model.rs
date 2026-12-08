@@ -1,5 +1,6 @@
 //! Модель проєкту: медіа, доріжки, кліпи. Серіалізується в JSON (`*.erproj`).
 
+use crate::audio::{AudioFx, MasterAudio};
 use crate::grade::Grade;
 use crate::keys::{Keyframes, SpeedPoint, Transform};
 use crate::time::Time;
@@ -201,6 +202,9 @@ pub struct Clip {
     /// Кольорокорекція.
     #[serde(default, skip_serializing_if = "Grade::is_default")]
     pub grade: Grade,
+    /// Звукові ефекти кліпа.
+    #[serde(default, skip_serializing_if = "AudioFx::is_default")]
+    pub audio_fx: AudioFx,
 }
 
 impl Clip {
@@ -241,6 +245,26 @@ pub struct Track {
     /// Заблокована доріжка: ні ти, ні агент не змінюєте її кліпи.
     #[serde(default)]
     pub locked: bool,
+    /// Мікшер: гучність доріжки (1 = 0 дБ), панорама -1..1, соло.
+    #[serde(default = "one")]
+    pub volume: f32,
+    #[serde(default)]
+    pub pan: f32,
+    #[serde(default)]
+    pub solo: bool,
+    /// Автоприглушення (дакінг): доріжка тихшає, коли звучать інші (голос). 0..1 — сила.
+    #[serde(default)]
+    pub duck: Option<f32>,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+impl Track {
+    pub fn new(id: String, kind: TrackKind, name: String) -> Track {
+        Track { id, kind, name, clips: vec![], muted: false, hidden: false, locked: false, volume: 1.0, pan: 0.0, solo: false, duck: None }
+    }
 }
 
 impl Track {
@@ -269,6 +293,8 @@ pub struct Project {
     pub tracks: Vec<Track>,
     pub markers: Vec<Marker>,
     next_id: u64,
+    #[serde(default, skip_serializing_if = "MasterAudio::is_default")]
+    pub master: MasterAudio,
 }
 
 impl Default for Project {
@@ -287,10 +313,11 @@ impl Project {
             tracks: vec![],
             markers: vec![],
             next_id: 1,
+            master: MasterAudio::default(),
         };
         for (kind, name) in [(TrackKind::Video, "Відео 1"), (TrackKind::Audio, "Аудіо 1"), (TrackKind::Text, "Текст 1")] {
             let id = p.new_id("t");
-            p.tracks.push(Track { id, kind, name: name.into(), clips: vec![], muted: false, hidden: false, locked: false });
+            p.tracks.push(Track::new(id, kind, name.into()));
         }
         p
     }

@@ -71,7 +71,7 @@ pub fn setup(ctx: &egui::Context) {
     w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_DIM);
     w.noninteractive.corner_radius = r;
 
-    w.inactive.bg_fill = CARD;
+    w.inactive.bg_fill = CARD_HI;
     w.inactive.weak_bg_fill = CARD;
     w.inactive.bg_stroke = Stroke::NONE;
     w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
@@ -110,12 +110,7 @@ pub fn toggle_icon(ui: &mut egui::Ui, on: bool, glyph: &str, tip: &str) -> egui:
 
 /// Основна акцентна кнопка.
 pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(egui::RichText::new(text).strong().color(Color32::WHITE))
-            .fill(ACCENT)
-            .corner_radius(CornerRadius::same(8))
-            .min_size(egui::vec2(0.0, 30.0)),
-    )
+    ui.add(egui::Button::new(egui::RichText::new(text).strong().color(Color32::WHITE)).fill(ACCENT).corner_radius(CornerRadius::same(8)).min_size(egui::vec2(0.0, 30.0)))
 }
 
 /// Картка-секція з заголовком.

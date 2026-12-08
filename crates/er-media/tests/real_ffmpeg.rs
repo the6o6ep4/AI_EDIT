@@ -230,3 +230,67 @@ fn color_grade_render() {
     assert!(st.mean_rgb[2] > st.mean_rgb[0] && st.mean_luma > 0.05, "{st:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Амплітуда частоти `hz` у PCM s16le стерео 48 кГц (лівий канал), у вікні секунд.
+fn tone_level(pcm: &[u8], hz: f64, from: f64, to: f64) -> f64 {
+    let s: Vec<f64> = pcm.chunks_exact(4).map(|b| i16::from_le_bytes([b[0], b[1]]) as f64 / 32768.0).collect();
+    let (a, b) = ((from * 48000.0) as usize, ((to * 48000.0) as usize).min(s.len()));
+    let (mut re, mut im) = (0.0, 0.0);
+    for (i, v) in s[a..b].iter().enumerate() {
+        let ph = 2.0 * std::f64::consts::PI * hz * i as f64 / 48000.0;
+        re += v * ph.cos();
+        im += v * ph.sin();
+    }
+    2.0 * (re * re + im * im).sqrt() / (b - a) as f64
+}
+
+#[test]
+fn audio_mix_ducking_fx() {
+    if !have_ffmpeg() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("er-mix-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let voice = make_sample(&dir); // 440 Гц: 0–2 с звук, 2–4 тиша, 4–6 звук
+    let music = dir.join("music.wav");
+    assert!(std::process::Command::new(ffmpeg_bin()).args(["-v", "error", "-y", "-f", "lavfi", "-i", "sine=f=220:d=6"]).arg(&music).status().unwrap().success());
+    let u = EditOrigin::User;
+    let t = Time::from_secs;
+    let mut e = Editor::new(Project::new("mix"));
+    let mv = e.apply(Command::ImportMedia { asset: probe::probe(&voice).unwrap() }, u).unwrap()[0].clone();
+    let mm = e.apply(Command::ImportMedia { asset: probe::probe(&music).unwrap() }, u).unwrap()[0].clone();
+    let a1 = e.project.tracks.iter().find(|t| t.kind == TrackKind::Audio).unwrap().id.clone();
+    let a2 = e.apply(Command::AddTrack { kind: TrackKind::Audio, name: Some("Музика".into()), index: None }, u).unwrap()[0].clone();
+    let vc = e.apply(Command::AddClip { track: a1.clone(), asset: mv, source_in: t(0.0), source_out: t(6.0), start: Some(t(0.0)) }, u).unwrap()[0].clone();
+    e.apply(Command::AddClip { track: a2.clone(), asset: mm, source_in: t(0.0), source_out: t(6.0), start: Some(t(0.0)) }, u).unwrap();
+    let pcm = |e: &Editor| {
+        let args = export::audio_preview_args(&e.project, Time::ZERO).unwrap();
+        let out = std::process::Command::new(ffmpeg_bin()).args(&args).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let base = pcm(&e);
+    let m_talk0 = tone_level(&base, 220.0, 0.5, 1.5);
+    // Дакінг: музика тихшає, поки звучить голос, і повертається в паузі.
+    e.apply(Command::SetTrackMix { track: a2.clone(), volume: None, pan: None, solo: None, duck: Some(0.8) }, u).unwrap();
+    let d = pcm(&e);
+    let (m_talk, m_pause) = (tone_level(&d, 220.0, 0.5, 1.5), tone_level(&d, 220.0, 2.7, 3.7));
+    assert!(m_talk < m_talk0 * 0.6, "під голосом музика тихша: {m_talk} vs {m_talk0}");
+    assert!(m_pause > m_talk * 1.5, "у паузі музика повертається: {m_pause} vs {m_talk}");
+    // Соло голосу: музики немає зовсім. Панорама вліво: правий канал тихий.
+    e.apply(Command::SetTrackMix { track: a1.clone(), volume: None, pan: Some(-1.0), solo: Some(true), duck: None }, u).unwrap();
+    let s = pcm(&e);
+    assert!(tone_level(&s, 220.0, 0.5, 1.5) < 0.005);
+    let right: Vec<u8> = s.chunks_exact(4).flat_map(|b| [b[2], b[3], b[2], b[3]]).collect();
+    assert!(tone_level(&right, 440.0, 0.5, 1.5) < 0.01 && tone_level(&s, 440.0, 0.5, 1.5) > 0.05);
+    // Ефекти кліпа (EQ, компресор, шумозаглушення) і нормалізація при експорті — ffmpeg приймає граф.
+    let fx = AudioFx { eq: Some(Eq { low_db: 3.0, mid_db: -2.0, mid_hz: 1000.0, high_db: 2.0, low_cut: true }), compressor: Some(Compressor::default()), denoise: Some(0.5) };
+    e.apply(Command::SetAudioFx { clip: vc, fx }, u).unwrap();
+    e.apply(Command::SetMaster { master: MasterAudio { limiter: true, loudness_lufs: Some(-14.0) } }, u).unwrap();
+    assert!(tone_level(&pcm(&e), 440.0, 0.5, 1.5) > 0.03);
+    let out = dir.join("out.mp4");
+    let plan = export::plan(&e.project, &out, &export::ExportOptions { size: Some((160, 120)), ..Default::default() }).unwrap();
+    export::run(&plan, |_| {}).unwrap();
+    assert!(probe::probe(&out).unwrap().has_audio);
+    let _ = std::fs::remove_dir_all(&dir);
+}

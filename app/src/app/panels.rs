@@ -108,7 +108,13 @@ fn anim_row(ui: &mut egui::Ui, c: &Clip, param: Param, label: &str, local: Time,
     let at_key = c.keys.get(&param).and_then(|k| k.iter().find(|k| (k.at - local).0.abs() <= eps)).copied();
     let mut out = None;
     ui.horizontal(|ui| {
-        let state = if at_key.is_some() { 2 } else if animated { 1 } else { 0 };
+        let state = if at_key.is_some() {
+            2
+        } else if animated {
+            1
+        } else {
+            0
+        };
         let tip = match (at_key.is_some(), inside) {
             (true, _) => "Прибрати ключовий кадр",
             (false, true) => "Додати ключовий кадр під плейхедом",
@@ -128,11 +134,7 @@ fn anim_row(ui: &mut egui::Ui, c: &Clip, param: Param, label: &str, local: Time,
         if ui.add(egui::Slider::new(&mut v, range).suffix(suffix).max_decimals(2)).changed() && (v - orig).abs() > 0.006 {
             let nv = v / mul;
             let key = format!("anim:{}:{param:?}:{}", c.id, if animated { local.0 } else { -1 });
-            let cmd = if animated {
-                inside.then(|| Command::SetKey { clip: c.id.clone(), param, at: local, value: nv, ease: None })
-            } else {
-                Some(static_cmd(c, param, nv))
-            };
+            let cmd = if animated { inside.then(|| Command::SetKey { clip: c.id.clone(), param, at: local, value: nv, ease: None }) } else { Some(static_cmd(c, param, nv)) };
             out = cmd.map(|cmd| AnimOut::Live(cmd, key));
         }
     });
@@ -170,11 +172,7 @@ fn speed_curve_editor(ui: &mut egui::Ui, c: &Clip) -> Option<Vec<SpeedPoint>> {
         painter.hline(rect.x_range(), y, Stroke::new(1.0, theme::BORDER));
         painter.text(Pos2::new(rect.left() + 4.0, y + if s > 5.0 { 1.0 } else { -1.0 }), a, l, egui::FontId::proportional(9.0), theme::TEXT_FAINT);
     }
-    let mut curve = if c.speed_curve.is_empty() {
-        vec![SpeedPoint { pos: 0.0, speed: c.speed as f32 }, SpeedPoint { pos: 1.0, speed: c.speed as f32 }]
-    } else {
-        c.speed_curve.clone()
-    };
+    let mut curve = if c.speed_curve.is_empty() { vec![SpeedPoint { pos: 0.0, speed: c.speed as f32 }, SpeedPoint { pos: 1.0, speed: c.speed as f32 }] } else { c.speed_curve.clone() };
     let line: Vec<Pos2> = curve.iter().map(|p| Pos2::new(x_of(p.pos), y_of(p.speed))).collect();
     painter.add(egui::Shape::line(line.clone(), Stroke::new(2.0, theme::ACCENT)));
     let drag_id = ui.scope_id().with(("curve-drag", &c.id));
@@ -280,7 +278,8 @@ impl EditRoomApp {
                         ui.close();
                     }
                     ui.separator();
-                    for (kind, label) in [(TrackKind::Video, "Додати відеодоріжку"), (TrackKind::Audio, "Додати аудіодоріжку"), (TrackKind::Text, "Додати текстову доріжку")] {
+                    for (kind, label) in [(TrackKind::Video, "Додати відеодоріжку"), (TrackKind::Audio, "Додати аудіодоріжку"), (TrackKind::Text, "Додати текстову доріжку")]
+                    {
                         if ui.button(label).clicked() {
                             self.apply(Command::AddTrack { kind, name: None, index: None });
                             ui.close();
@@ -341,7 +340,12 @@ impl EditRoomApp {
         tabs(
             ui,
             &mut self.left_tab,
-            &[(LeftTab::Media, icon::FILM_STRIP, "Медіа"), (LeftTab::Text, icon::TEXT_T, "Текст"), (LeftTab::Effects, icon::MAGIC_WAND, "Ефекти"), (LeftTab::Transitions, icon::ARROWS_LEFT_RIGHT, "Переходи")],
+            &[
+                (LeftTab::Media, icon::FILM_STRIP, "Медіа"),
+                (LeftTab::Text, icon::TEXT_T, "Текст"),
+                (LeftTab::Effects, icon::MAGIC_WAND, "Ефекти"),
+                (LeftTab::Transitions, icon::ARROWS_LEFT_RIGHT, "Переходи"),
+            ],
         );
         ui.add_space(6.0);
         egui::ScrollArea::vertical().id_salt("left-scroll").auto_shrink([false, false]).show(ui, |ui| match self.left_tab {
@@ -386,7 +390,13 @@ impl EditRoomApp {
                                 if let Some(tex) = self.cache.poster(&m.path) {
                                     painter.image(tex.id(), r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                                 } else {
-                                    let g = if m.has_video { icon::FILM_STRIP } else if m.has_audio { icon::WAVEFORM } else { icon::IMAGE };
+                                    let g = if m.has_video {
+                                        icon::FILM_STRIP
+                                    } else if m.has_audio {
+                                        icon::WAVEFORM
+                                    } else {
+                                        icon::IMAGE
+                                    };
                                     painter.text(r.center(), egui::Align2::CENTER_CENTER, g, egui::FontId::proportional(28.0), theme::TEXT_FAINT);
                                 }
                                 // Тривалість.
@@ -642,26 +652,14 @@ impl EditRoomApp {
                     let a = slider_row(ui, "Поява", &mut fi, 0.0..=max, " с").changed();
                     let b = slider_row(ui, "Згасання", &mut fo, 0.0..=max, " с").changed();
                     if a || b {
-                        live.push((Command::SetFades { clip: id.clone(), fade_in: Time::from_secs(fi.round_to(0.05) as f64), fade_out: Time::from_secs(fo.round_to(0.05) as f64) }, format!("fade:{id}")));
+                        live.push((
+                            Command::SetFades { clip: id.clone(), fade_in: Time::from_secs(fi.round_to(0.05) as f64), fade_out: Time::from_secs(fo.round_to(0.05) as f64) },
+                            format!("fade:{id}"),
+                        ));
                     }
-                });
-                ui.add_space(6.0);
-                section(ui, "КАДР", |ui| {
-                    let mut f = c.framing;
-                    let mut changed = false;
-                    ui.horizontal(|ui| {
-                        ui.add_sized([86.0, 20.0], egui::Label::new(RichText::new("Розміщення").color(theme::TEXT_DIM)));
-                        changed |= ui.selectable_value(&mut f.mode, FitMode::Fit, "Вписати").on_hover_text("Увесь кадр, з полями").changed();
-                        changed |= ui.selectable_value(&mut f.mode, FitMode::Fill, "Заповнити").on_hover_text("Без полів, краї обрізаються").changed();
-                    });
-                    changed |= slider_row(ui, "Масштаб", &mut f.zoom, 0.5..=3.0, "x").changed();
-                    changed |= slider_row(ui, "Зсув X", &mut f.pan_x, -1.0..=1.0, "").changed();
-                    changed |= slider_row(ui, "Зсув Y", &mut f.pan_y, -1.0..=1.0, "").changed();
-                    if changed {
-                        live.push((Command::SetFraming { clip: id.clone(), framing: f }, format!("frame:{id}")));
-                    }
-                    if !c.framing.is_default() && ui.small_button(format!("{} Скинути кадр", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
-                        cmds.push(Command::SetFraming { clip: id.clone(), framing: Framing::default() });
+                    ui.add_space(4.0);
+                    if let Some(fx) = self.audio_fx_ui(ui, &c) {
+                        live.push((Command::SetAudioFx { clip: id.clone(), fx }, format!("afx:{id}")));
                     }
                 });
                 let is_video = {
@@ -670,16 +668,39 @@ impl EditRoomApp {
                 };
                 if is_video {
                     ui.add_space(6.0);
+                    section(ui, "КАДР", |ui| {
+                        let mut f = c.framing;
+                        let mut changed = false;
+                        ui.horizontal(|ui| {
+                            ui.add_sized([86.0, 20.0], egui::Label::new(RichText::new("Розміщення").color(theme::TEXT_DIM)));
+                            changed |= ui.selectable_value(&mut f.mode, FitMode::Fit, "Вписати").on_hover_text("Увесь кадр, з полями").changed();
+                            changed |= ui.selectable_value(&mut f.mode, FitMode::Fill, "Заповнити").on_hover_text("Без полів, краї обрізаються").changed();
+                        });
+                        changed |= slider_row(ui, "Масштаб", &mut f.zoom, 0.5..=3.0, "x").changed();
+                        changed |= slider_row(ui, "Зсув X", &mut f.pan_x, -1.0..=1.0, "").changed();
+                        changed |= slider_row(ui, "Зсув Y", &mut f.pan_y, -1.0..=1.0, "").changed();
+                        if changed {
+                            live.push((Command::SetFraming { clip: id.clone(), framing: f }, format!("frame:{id}")));
+                        }
+                        if !c.framing.is_default() && ui.small_button(format!("{} Скинути кадр", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
+                            cmds.push(Command::SetFraming { clip: id.clone(), framing: Framing::default() });
+                        }
+                    });
+                }
+                if is_video {
+                    ui.add_space(6.0);
                     section(ui, "КОЛІР", |ui| {
                         if let Some(g) = self.color_section(ui, &c, &mut cmds) {
                             live.push((Command::SetGrade { clip: id.clone(), grade: g }, format!("grade:{id}")));
                         }
                     });
                 }
-                ui.add_space(6.0);
-                section(ui, "ТРАНСФОРМАЦІЯ І АНІМАЦІЯ", |ui| {
-                    self.anim_section(ui, &c, local, inside, true, &mut anim, &mut cmds);
-                });
+                if is_video {
+                    ui.add_space(6.0);
+                    section(ui, "ТРАНСФОРМАЦІЯ І АНІМАЦІЯ", |ui| {
+                        self.anim_section(ui, &c, local, inside, true, &mut anim, &mut cmds);
+                    });
+                }
                 ui.add_space(6.0);
                 section(ui, "ПЕРЕХІД НА ВХОДІ", |ui| {
                     let cur = c.transition_in;
@@ -702,62 +723,64 @@ impl EditRoomApp {
                         }
                     }
                 });
-                ui.add_space(6.0);
-                section(ui, "ЕФЕКТИ", |ui| {
-                    if c.effects.is_empty() {
-                        hint(ui, "Немає. Додай нижче або у вкладці «Ефекти».");
-                    }
-                    for (i, e) in c.effects.iter().enumerate() {
-                        let mut e2 = e.clone();
-                        let mut remove = false;
-                        egui::Frame::new().fill(theme::CARD_HI).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(8)).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new(effect_label(e)).strong());
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if icon_button(ui, icon::X, "Прибрати ефект").clicked() {
-                                        remove = true;
-                                    }
+                if is_video {
+                    ui.add_space(6.0);
+                    section(ui, "ЕФЕКТИ", |ui| {
+                        if c.effects.is_empty() {
+                            hint(ui, "Немає. Додай нижче або у вкладці «Ефекти».");
+                        }
+                        for (i, e) in c.effects.iter().enumerate() {
+                            let mut e2 = e.clone();
+                            let mut remove = false;
+                            egui::Frame::new().fill(theme::CARD_HI).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(8)).show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(effect_label(e)).strong());
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if icon_button(ui, icon::X, "Прибрати ефект").clicked() {
+                                            remove = true;
+                                        }
+                                    });
                                 });
+                                match &mut e2 {
+                                    Effect::Color { exposure, contrast, saturation, temperature } => {
+                                        slider_row(ui, "Яскравість", exposure, -1.0..=1.0, "");
+                                        slider_row(ui, "Контраст", contrast, -1.0..=1.0, "");
+                                        slider_row(ui, "Насиченість", saturation, -1.0..=1.0, "");
+                                        slider_row(ui, "Температура", temperature, -1.0..=1.0, "");
+                                    }
+                                    Effect::Blur { radius } => {
+                                        slider_row(ui, "Сила", radius, 0.0..=30.0, "");
+                                    }
+                                    Effect::Sharpen { amount } => {
+                                        slider_row(ui, "Сила", amount, 0.0..=3.0, "");
+                                    }
+                                    Effect::Vignette { amount } => {
+                                        slider_row(ui, "Сила", amount, 0.0..=1.0, "");
+                                    }
+                                    Effect::Zoom { from, to } => {
+                                        slider_row(ui, "Від", from, 1.0..=2.0, "x");
+                                        slider_row(ui, "До", to, 1.0..=2.0, "x");
+                                    }
+                                    Effect::BlackAndWhite => {}
+                                }
                             });
-                            match &mut e2 {
-                                Effect::Color { exposure, contrast, saturation, temperature } => {
-                                    slider_row(ui, "Яскравість", exposure, -1.0..=1.0, "");
-                                    slider_row(ui, "Контраст", contrast, -1.0..=1.0, "");
-                                    slider_row(ui, "Насиченість", saturation, -1.0..=1.0, "");
-                                    slider_row(ui, "Температура", temperature, -1.0..=1.0, "");
+                            if remove {
+                                cmds.push(Command::RemoveEffect { clip: id.clone(), index: i });
+                            } else if e2 != *e {
+                                live.push((Command::UpdateEffect { clip: id.clone(), index: i, effect: e2 }, format!("fx:{id}:{i}")));
+                            }
+                        }
+                        ui.menu_button(format!("{}  Додати ефект", icon::PLUS), |ui| {
+                            for (g, name, effect) in effect_presets() {
+                                if ui.button(format!("{g}  {name}")).clicked() {
+                                    cmds.push(Command::AddEffect { clip: id.clone(), effect });
+                                    ui.close();
                                 }
-                                Effect::Blur { radius } => {
-                                    slider_row(ui, "Сила", radius, 0.0..=30.0, "");
-                                }
-                                Effect::Sharpen { amount } => {
-                                    slider_row(ui, "Сила", amount, 0.0..=3.0, "");
-                                }
-                                Effect::Vignette { amount } => {
-                                    slider_row(ui, "Сила", amount, 0.0..=1.0, "");
-                                }
-                                Effect::Zoom { from, to } => {
-                                    slider_row(ui, "Від", from, 1.0..=2.0, "x");
-                                    slider_row(ui, "До", to, 1.0..=2.0, "x");
-                                }
-                                Effect::BlackAndWhite => {}
                             }
                         });
-                        if remove {
-                            cmds.push(Command::RemoveEffect { clip: id.clone(), index: i });
-                        } else if e2 != *e {
-                            live.push((Command::UpdateEffect { clip: id.clone(), index: i, effect: e2 }, format!("fx:{id}:{i}")));
-                        }
-                    }
-                    ui.menu_button(format!("{}  Додати ефект", icon::PLUS), |ui| {
-                        for (g, name, effect) in effect_presets() {
-                            if ui.button(format!("{g}  {name}")).clicked() {
-                                cmds.push(Command::AddEffect { clip: id.clone(), effect });
-                                ui.close();
-                            }
-                        }
                     });
-                });
+                }
             }
             ClipKind::Text { text, style } => {
                 section(ui, "ТЕКСТ", |ui| {
@@ -859,23 +882,30 @@ impl EditRoomApp {
             }
             let here: Vec<(Param, er_core::Key)> = c.keys.iter().filter_map(|(p, ks)| ks.iter().find(|k| (k.at - local).0.abs() <= eps).map(|k| (*p, *k))).collect();
             if let Some((_, k0)) = here.first() {
-                egui::ComboBox::from_id_salt("ease").selected_text(k0.ease.label()).width(90.0).show_ui(ui, |ui| {
-                    for e in [Ease::Linear, Ease::Smooth, Ease::Hold] {
-                        if ui.selectable_label(k0.ease == e, e.label()).clicked() {
-                            for (p, k) in &here {
-                                cmds.push(Command::SetKey { clip: c.id.clone(), param: *p, at: k.at, value: k.value, ease: Some(e) });
+                egui::ComboBox::from_id_salt("ease")
+                    .selected_text(k0.ease.label())
+                    .width(90.0)
+                    .show_ui(ui, |ui| {
+                        for e in [Ease::Linear, Ease::Smooth, Ease::Hold] {
+                            if ui.selectable_label(k0.ease == e, e.label()).clicked() {
+                                for (p, k) in &here {
+                                    cmds.push(Command::SetKey { clip: c.id.clone(), param: *p, at: k.at, value: k.value, ease: Some(e) });
+                                }
                             }
                         }
-                    }
-                })
-                .response
-                .on_hover_text("Як значення йде від цього ключа до наступного");
+                    })
+                    .response
+                    .on_hover_text("Як значення йде від цього ключа до наступного");
             }
             if !c.keys.is_empty() && ui.small_button(format!("{} Усі", icon::TRASH)).on_hover_text("Прибрати всі ключові кадри кліпа").clicked() {
                 cmds.push(Command::ClearKeys { clip: c.id.clone(), param: None });
             }
         });
-        if media && !c.transform.is_default() && !c.keys.keys().any(|p| matches!(p, Param::X | Param::Y | Param::Scale | Param::Rotation)) && ui.small_button(format!("{} Скинути трансформацію", icon::ARROW_COUNTER_CLOCKWISE)).clicked() {
+        if media
+            && !c.transform.is_default()
+            && !c.keys.keys().any(|p| matches!(p, Param::X | Param::Y | Param::Scale | Param::Rotation))
+            && ui.small_button(format!("{} Скинути трансформацію", icon::ARROW_COUNTER_CLOCKWISE)).clicked()
+        {
             cmds.push(Command::SetTransform { clip: c.id.clone(), transform: Transform::default() });
         }
         hint(ui, "Ромбик — ключовий кадр під плейхедом. Коли ключі є, повзунок змінює значення в поточному моменті.");
@@ -950,7 +980,8 @@ impl EditRoomApp {
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.prefs.follow_agent, "Стежити за змінами");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(format!("${:.3}", self.agent.cost)).monospace().color(theme::TEXT_DIM)).on_hover_text(format!("Токени: {} вх. / {} вих.", self.agent.tokens.0, self.agent.tokens.1));
+                ui.label(RichText::new(format!("${:.3}", self.agent.cost)).monospace().color(theme::TEXT_DIM))
+                    .on_hover_text(format!("Токени: {} вх. / {} вих.", self.agent.tokens.0, self.agent.tokens.1));
             });
         });
 
@@ -1203,6 +1234,9 @@ impl EditRoomApp {
                         }
                     }
                 });
+                if crate::theme::toggle_icon(ui, self.show_mixer, icon::SLIDERS_HORIZONTAL, "Мікшер: гучність, панорама, соло, дакінг доріжок").clicked() {
+                    self.show_mixer = !self.show_mixer;
+                }
                 if toggle_icon(ui, self.prefs.show_scopes, icon::CHART_BAR, "Скопи кольору: гістограма, парейд, хвиля, вектороскоп").clicked() {
                     self.prefs.show_scopes = !self.prefs.show_scopes;
                 }
@@ -1278,7 +1312,8 @@ impl EditRoomApp {
                     }
                     ui.separator();
                     let snap = self.timeline.snap;
-                    if toggle_icon(ui, snap, icon::MAGNET, if snap { "Магніт увімкнено: кліпи прилипають до країв і плейхеда" } else { "Магніт вимкнено" }).clicked() {
+                    if toggle_icon(ui, snap, icon::MAGNET, if snap { "Магніт увімкнено: кліпи прилипають до країв і плейхеда" } else { "Магніт вимкнено" }).clicked()
+                    {
                         self.timeline.snap = !snap;
                     }
                 });

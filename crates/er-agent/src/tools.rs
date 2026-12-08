@@ -345,6 +345,61 @@ pub struct ColorStatsArg {
 }
 
 #[derive(Deserialize, JsonSchema)]
+pub struct TrackMixArg {
+    pub track_id: String,
+    /// Гучність доріжки в дБ (-60..+12, 0 — без змін).
+    pub volume_db: Option<f32>,
+    /// Панорама -1 (ліво) .. 1 (право).
+    pub pan: Option<f32>,
+    pub solo: Option<bool>,
+    /// Автоприглушення: доріжка (музика) тихшає, коли звучать інші (голос). 0 — вимкнути, 0.3 — легко, 0.8 — сильно.
+    pub ducking: Option<f32>,
+}
+
+#[derive(Deserialize, JsonSchema, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioPresetArg {
+    /// Зріз гулу, шумозаглушення, розбірливість, компресор — для мови.
+    CleanVoice,
+    /// Прибрати всі ефекти.
+    None,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct EqArg {
+    pub low_db: f32,
+    pub mid_db: f32,
+    pub mid_hz: Option<f32>,
+    pub high_db: f32,
+    pub low_cut: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct CompArg {
+    pub threshold_db: f32,
+    pub ratio: f32,
+    pub makeup_db: Option<f32>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct AudioFxArg {
+    pub clip_id: String,
+    pub preset: Option<AudioPresetArg>,
+    /// Шумозаглушення 0..1 (0 — вимкнути).
+    pub denoise: Option<f32>,
+    pub eq: Option<EqArg>,
+    pub compressor: Option<CompArg>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct MasterArg {
+    /// Ціль гучності експорту в LUFS: -14 (YouTube, соцмережі), -16 (подкаст), -23 (ТБ). 0 — без нормалізації.
+    pub loudness_lufs: Option<f32>,
+    /// Обмежувач піків -1 дБ на виході.
+    pub limiter: Option<bool>,
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct ClipArg {
     pub clip_id: String,
 }
@@ -520,6 +575,9 @@ pub fn definitions() -> Vec<Value> {
         tool::<SetColorGrade>("set_color_grade", "Кольорокорекція кліпа: образ (look), колеса тіней/півтонів/світел, насиченість, крива яскравості, LUT."),
         tool::<SetSecondary>("set_secondary_correction", "Вторинна корекція: змінити лише вибраний колір (кваліфікатор) і/або область кадру (вікно-маска), напр. освітлити обличчя, зробити небо синішим, затемнити краї."),
         tool::<ColorStatsArg>("color_stats", "Виміряти колір готового кадру таймлайну (після корекції): середня яскравість, пересвіти, провали, насиченість, середній RGB. Для самоперевірки й вирівнювання кліпів між собою."),
+        tool::<TrackMixArg>("set_track_mix", "Мікшер доріжки: гучність у дБ, панорама, соло, автоприглушення музики під голос (ducking)."),
+        tool::<AudioFxArg>("set_audio_effects", "Звукові ефекти кліпа: пресет clean_voice для мови або вручну шумозаглушення, еквалайзер, компресор."),
+        tool::<MasterArg>("set_master_audio", "Майстер-звук: нормалізація гучності експорту (LUFS) і обмежувач піків."),
         tool::<ClipArg>("duplicate_clip", "Зробити копію кліпа одразу після нього (або в кінці доріжки)."),
         tool::<AddTransition>("add_transition", "Поставити перехід на початку кліпа (kind=none прибирає перехід)."),
         tool::<ApplyEffect>("apply_effect", "Додати ефект до кліпа або прибрати всі (clear_all)."),
@@ -880,6 +938,47 @@ async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, Too
                 .collect();
             Ok(ToolResult { content: vec![json!({"type":"text","text": serde_json::to_string(&out).unwrap()})], is_error: false, summary: "Виміряно колір кадрів".into(), changed: vec![], control: None })
         }
+        "set_track_mix" => {
+            let a: TrackMixArg = parse(input)?;
+            let volume = a.volume_db.map(|d| if d <= -59.9 { 0.0 } else { 10f32.powf(d.clamp(-60.0, 12.0) / 20.0) });
+            edit(ctx, Command::SetTrackMix { track: a.track_id, volume, pan: a.pan, solo: a.solo, duck: a.ducking })
+        }
+        "set_audio_effects" => {
+            let a: AudioFxArg = parse(input)?;
+            let mut fx = ctx.editor.lock().unwrap().project.clip(&a.clip_id).map(|c| c.audio_fx).ok_or_else(|| ToolResult::error(format!("немає кліпа {}", a.clip_id)))?;
+            match a.preset {
+                Some(AudioPresetArg::CleanVoice) => {
+                    fx = AudioFx {
+                        eq: Some(Eq { low_db: -2.0, mid_db: 2.5, mid_hz: 3000.0, high_db: 1.5, low_cut: true }),
+                        compressor: Some(Compressor { threshold_db: -22.0, ratio: 3.5, attack_ms: 10.0, release_ms: 180.0, makeup_db: 4.0 }),
+                        denoise: Some(0.35),
+                    }
+                }
+                Some(AudioPresetArg::None) => fx = AudioFx::default(),
+                None => {}
+            }
+            if let Some(d) = a.denoise {
+                fx.denoise = (d > 0.0).then_some(d);
+            }
+            if let Some(e) = a.eq {
+                fx.eq = Some(Eq { low_db: e.low_db, mid_db: e.mid_db, mid_hz: e.mid_hz.unwrap_or(1500.0), high_db: e.high_db, low_cut: e.low_cut.unwrap_or(false) });
+            }
+            if let Some(c) = a.compressor {
+                fx.compressor = Some(Compressor { threshold_db: c.threshold_db, ratio: c.ratio, makeup_db: c.makeup_db.unwrap_or(0.0), ..Compressor::default() });
+            }
+            edit(ctx, Command::SetAudioFx { clip: a.clip_id, fx })
+        }
+        "set_master_audio" => {
+            let a: MasterArg = parse(input)?;
+            let mut m = ctx.editor.lock().unwrap().project.master;
+            if let Some(l) = a.loudness_lufs {
+                m.loudness_lufs = (l < 0.0).then_some(l);
+            }
+            if let Some(l) = a.limiter {
+                m.limiter = l;
+            }
+            edit(ctx, Command::SetMaster { master: m })
+        }
         "duplicate_clip" => {
             let a: ClipArg = parse(input)?;
             edit(ctx, Command::DuplicateClip { clip: a.clip_id })
@@ -1060,7 +1159,8 @@ pub fn project_summary(p: &Project) -> Value {
         "name": p.name,
         "format": format!("{}x{} @ {:.3} fps", p.settings.width, p.settings.height, p.settings.fps()),
         "duration_sec": r2(p.duration()),
-        "tracks": p.tracks.iter().map(|t| json!({"id": t.id, "kind": t.kind, "name": t.name, "clips": t.clips.len(), "end_sec": r2(t.end()), "muted": t.muted})).collect::<Vec<_>>(),
+        "tracks": p.tracks.iter().map(|t| json!({"id": t.id, "kind": t.kind, "name": t.name, "clips": t.clips.len(), "end_sec": r2(t.end()), "muted": t.muted, "volume_db": ((20.0 * t.volume.max(1e-4).log10()) * 10.0).round() / 10.0, "pan": t.pan, "solo": t.solo, "ducking": t.duck})).collect::<Vec<_>>(),
+        "master_audio": p.master,
         "media": p.media.iter().map(|m| json!({"id": m.id, "name": m.name, "duration_sec": r2(m.duration)})).collect::<Vec<_>>(),
         "markers": p.markers.iter().map(|m| json!({"at": r2(m.at), "label": m.label})).collect::<Vec<_>>(),
     })
@@ -1092,6 +1192,9 @@ pub fn timeline_json(p: &Project, s: Time, e: Time) -> Value {
                     }
                     if !c.transform.is_default() {
                         v["transform"] = json!(c.transform);
+                    }
+                    if !c.audio_fx.is_default() {
+                        v["audio_fx"] = json!(c.audio_fx);
                     }
                     if !c.grade.is_default() {
                         v["color_grade"] = json!(c.grade);

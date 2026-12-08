@@ -326,8 +326,11 @@ fn unique() -> u64 {
 
 /// Аудіограф: усі звукові кліпи. Повертає мітку виходу.
 fn audio_graph(p: &Project, total: Time, inputs: &mut Inputs, g: &mut Vec<String>) -> String {
+    // Звичайні доріжки і ті, що приглушуються під них (дакінг).
     let mut asegs = vec![];
-    for t in p.tracks.iter().filter(|t| t.kind != TrackKind::Text && !t.muted) {
+    let mut ducked: Vec<(String, f32)> = vec![];
+    let any_solo = p.tracks.iter().any(|t| t.solo && t.kind != TrackKind::Text);
+    for t in p.tracks.iter().filter(|t| t.kind != TrackKind::Text && !t.muted && (!any_solo || t.solo)) {
         if t.kind == TrackKind::Video && t.hidden {
             continue;
         }
@@ -366,10 +369,18 @@ fn audio_graph(p: &Project, total: Time, inputs: &mut Inputs, g: &mut Vec<String
                 format!("{parts}concat=n={n}:v=0:a=1")
             };
             chain += ",aresample=48000,aformat=sample_rates=48000:channel_layouts=stereo";
+            chain += &filters::audio_fx(&c.audio_fx);
             if c.is_animated(Param::Volume) {
                 chain += &format!(",volume=volume='max(0,{})':eval=frame", filters::param_expr(c, Param::Volume, "t"));
             } else {
                 chain += &format!(",volume={:.3}", c.volume);
+            }
+            if (t.volume - 1.0).abs() > 1e-3 {
+                chain += &format!(",volume={:.3}", t.volume);
+            }
+            if t.pan.abs() > 1e-3 {
+                let (l, r) = ((1.0 - t.pan).min(1.0), (1.0 + t.pan).min(1.0));
+                chain += &format!(",pan=stereo|c0={l:.3}*c0|c1={r:.3}*c1");
             }
             let fade_in = if c.fade_in > Time::ZERO { c.fade_in } else { c.transition_in.map(|t| t.duration).unwrap_or(Time::ZERO) };
             if fade_in > Time::ZERO {
@@ -382,18 +393,41 @@ fn audio_graph(p: &Project, total: Time, inputs: &mut Inputs, g: &mut Vec<String
             if ms > 0 {
                 chain += &format!(",adelay={ms}|{ms}");
             }
-            let l = format!("a{}", asegs.len());
+            let l = format!("a{}", asegs.len() + ducked.len());
             g.push(format!("{chain}[{l}]"));
-            asegs.push(l);
+            match t.duck {
+                Some(d) => ducked.push((l, d)),
+                None => asegs.push(l),
+            }
         }
     }
-    if asegs.is_empty() {
-        g.push(format!("anullsrc=r=48000:cl=stereo,atrim=duration={}[aout]", secs(total)));
+    let mix = |labels: &[String], out: &str, g: &mut Vec<String>| {
+        if labels.is_empty() {
+            g.push(format!("anullsrc=r=48000:cl=stereo,atrim=duration={}[{out}]", secs(total)));
+        } else {
+            let ins: String = labels.iter().map(|l| format!("[{l}]")).collect();
+            g.push(format!("{ins}amix=inputs={}:normalize=0:duration=longest,apad,atrim=duration={}[{out}]", labels.len(), secs(total)));
+        }
+    };
+    let mut out = "amain".to_string();
+    if !ducked.is_empty() && !asegs.is_empty() {
+        // Музика тихшає, коли звучить голос: sidechaincompress від зведення решти доріжок.
+        mix(&asegs, "avoice", g);
+        let labels: Vec<String> = ducked.iter().map(|(l, _)| l.clone()).collect();
+        mix(&labels, "aduckin", g);
+        let amount = ducked.iter().map(|(_, d)| *d).fold(0.0f32, f32::max);
+        g.push("[avoice]asplit=2[avo][asc]".into());
+        g.push(format!("[aduckin][asc]sidechaincompress=threshold=0.015:ratio={:.1}:attack=30:release=500:knee=4[aducked]", 2.0 + amount * 18.0));
+        g.push("[avo][aducked]amix=inputs=2:normalize=0:duration=longest[amain]".into());
     } else {
-        let ins: String = asegs.iter().map(|l| format!("[{l}]")).collect();
-        g.push(format!("{ins}amix=inputs={}:normalize=0:duration=longest,apad,atrim=duration={}[aout]", asegs.len(), secs(total)));
+        let all: Vec<String> = asegs.iter().cloned().chain(ducked.iter().map(|(l, _)| l.clone())).collect();
+        mix(&all, "amain", g);
     }
-    "aout".into()
+    if p.master.limiter {
+        g.push(format!("[{out}]alimiter=limit=0.891:level=0:attack=5:release=60[alim]"));
+        out = "alim".into();
+    }
+    out
 }
 
 fn build(p: &Project, s: &Spec, video: bool, audio: bool, temp_dir: &Path) -> Result<Graph> {
@@ -438,7 +472,12 @@ pub fn plan(p: &Project, out: &Path, opt: &ExportOptions) -> Result<ExportPlan> 
         s.fps_num = n;
         s.fps_den = d;
     }
-    let g = build(p, &s, true, true, &opt.temp_dir)?;
+    let mut g = build(p, &s, true, true, &opt.temp_dir)?;
+    if let (Some(lufs), Some(a)) = (p.master.loudness_lufs, g.audio.clone()) {
+        // Нормалізація гучності за стандартом EBU R128 (лише при експорті).
+        g.filters.push(format!("[{a}]loudnorm=I={lufs:.1}:TP=-1.5:LRA=11,aresample=48000[anorm]"));
+        g.audio = Some("anorm".into());
+    }
     let mut args: Vec<String> = vec!["-hide_banner".into(), "-y".into(), "-progress".into(), "pipe:1".into(), "-nostats".into()];
     args.extend(g.inputs.args);
     args.extend(["-filter_complex".into(), g.filters.join(";")]);
@@ -593,7 +632,7 @@ mod tests {
         assert_eq!(job.frames, 60);
         assert!(job.args.windows(2).any(|w| w[0] == "-ss" && w[1] == "3.0000"), "{:?}", job.args);
         let args = audio_preview_args(&e.project, Time::from_secs(2.0)).unwrap();
-        assert!(graph(&args).contains("atrim=duration=6.0000[aout]"), "{}", graph(&args));
+        assert!(graph(&args).contains("atrim=duration=6.0000[amain]"), "{}", graph(&args));
         assert!(audio_preview_args(&e.project, Time::from_secs(9.0)).is_none());
     }
 

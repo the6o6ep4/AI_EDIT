@@ -1,6 +1,7 @@
 //! Команди редагування. Через них проходить КОЖНА зміна проєкту: кнопки UI,
 //! гарячі клавіші та інструменти агента викликають ті самі команди.
 
+use crate::audio::{AudioFx, MasterAudio};
 use crate::grade::Grade;
 use crate::keys::{self, Ease, Key, Keyframes, Param, SpeedPoint, Transform};
 use crate::model::*;
@@ -104,6 +105,21 @@ pub enum Command {
     /// Крива швидкості (speed ramp). Вміст кліпа лишається тим самим, тривалість
     /// перераховується, наступні кліпи доріжки зсуваються. Порожній список — стала швидкість.
     SetSpeedCurve { clip: String, points: Vec<SpeedPoint> },
+    /// Мікшер доріжки: гучність (1 = 0 дБ, до 4), панорама -1..1, соло, дакінг (0 — вимкнути).
+    SetTrackMix {
+        track: String,
+        #[serde(default)]
+        volume: Option<f32>,
+        #[serde(default)]
+        pan: Option<f32>,
+        #[serde(default)]
+        solo: Option<bool>,
+        #[serde(default)]
+        duck: Option<f32>,
+    },
+    /// Звукові ефекти кліпа (повністю замінюють попередні).
+    SetAudioFx { clip: String, fx: AudioFx },
+    SetMaster { master: MasterAudio },
     /// Кольорокорекція кліпа (повністю замінює попередню).
     SetGrade { clip: String, grade: Grade },
     /// Копія кліпа одразу після нього (або в кінці доріжки, якщо місця немає).
@@ -159,6 +175,9 @@ impl Command {
             DuplicateClip { clip } => format!("Дубльовано {clip}"),
             SetTransform { clip, .. } => format!("Трансформація {clip}"),
             SetGrade { clip, .. } => format!("Колір {clip}"),
+            SetTrackMix { track, .. } => format!("Мікшер {track}"),
+            SetAudioFx { clip, .. } => format!("Звукові ефекти {clip}"),
+            SetMaster { .. } => "Майстер-звук".to_string(),
             SetKey { clip, param, at, value, .. } => format!("Ключ «{}» = {value:.2} на {at} у {clip}", param.label()),
             RemoveKey { clip, param, at } => format!("Прибрано ключ «{}» на {at} у {clip}", param.label()),
             ClearKeys { clip, param } => match param {
@@ -195,7 +214,7 @@ impl Command {
                     TrackKind::Text => 0,
                     TrackKind::Audio => p.tracks.len(),
                 });
-                let t = Track { id: id.clone(), kind: *kind, name: name.clone().unwrap_or(format!("{prefix} {n}")), clips: vec![], muted: false, hidden: false, locked: false };
+                let t = Track::new(id.clone(), *kind, name.clone().unwrap_or(format!("{prefix} {n}")));
                 p.tracks.insert(at.min(p.tracks.len()), t);
                 vec![id]
             }
@@ -415,6 +434,7 @@ impl Command {
                     keys: Keyframes::new(),
                     speed_curve: vec![],
                     grade: Grade::default(),
+                    audio_fx: AudioFx::default(),
                 };
                 let t = p.track_mut(track).unwrap();
                 t.clips.push(clip);
@@ -449,6 +469,7 @@ impl Command {
                     keys: Keyframes::new(),
                     speed_curve: vec![],
                     grade: Grade::default(),
+                    audio_fx: AudioFx::default(),
                 };
                 let t = p.track_mut(track).unwrap();
                 t.clips.push(clip);
@@ -641,6 +662,40 @@ impl Command {
                 c.framing = Framing { pan_x: framing.pan_x.clamp(-1.0, 1.0), pan_y: framing.pan_y.clamp(-1.0, 1.0), ..*framing };
                 c.origin = origin;
                 vec![clip.clone()]
+            }
+            SetTrackMix { track, volume, pan, solo, duck } => {
+                let t = p.track_mut(track).ok_or_else(|| nf(track))?;
+                if t.kind == TrackKind::Text {
+                    return Err(EditError::Invalid("у текстової доріжки немає звуку".into()));
+                }
+                if let Some(v) = volume {
+                    t.volume = v.clamp(0.0, 4.0);
+                }
+                if let Some(v) = pan {
+                    t.pan = v.clamp(-1.0, 1.0);
+                }
+                if let Some(v) = solo {
+                    t.solo = *v;
+                }
+                if let Some(d) = duck {
+                    t.duck = (*d > 0.0).then(|| d.clamp(0.05, 1.0));
+                }
+                vec![track.clone()]
+            }
+            SetAudioFx { clip, fx } => {
+                let c = editable(p, clip)?;
+                if matches!(c.kind, ClipKind::Text { .. }) {
+                    return Err(EditError::Invalid("у тексту немає звуку".into()));
+                }
+                c.audio_fx = fx.clamped();
+                c.origin = origin;
+                vec![clip.clone()]
+            }
+            SetMaster { master } => {
+                let mut m = *master;
+                m.loudness_lufs = m.loudness_lufs.map(|l| l.clamp(-40.0, -5.0));
+                p.master = m;
+                vec![]
             }
             SetGrade { clip, grade } => {
                 let c = editable(p, clip)?;

@@ -149,7 +149,9 @@ impl EditRoomApp {
     }
 
     pub(super) fn rename_window(&mut self, ctx: &egui::Context) {
-        let Some((id, mut name)) = self.rename_track.take() else { return };
+        let Some((id, mut name)) = self.rename_track.take() else {
+            return;
+        };
         let mut open = true;
         let mut done = None;
         egui::Window::new("Назва доріжки").open(&mut open).collapsible(false).resizable(false).show(ctx, |ui| {
