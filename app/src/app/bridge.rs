@@ -32,6 +32,10 @@ pub struct Shared {
     pub last_call: Option<Instant>,
     pub port: Option<u16>,
     pub error: Option<String>,
+    /// Що зараз бачить людина (для get_editor_state).
+    pub playhead: f64,
+    pub selected: Option<String>,
+    pub playing: bool,
 }
 
 #[derive(Clone)]
@@ -48,6 +52,10 @@ pub enum McpEvent {
     /// Проєкт замінено (відкрито або створено новий).
     Replaced(Option<PathBuf>),
     Saved(PathBuf),
+    /// Показати місце: перемістити плейхед і/або виділити кліп.
+    Seek { at: Option<f64>, select: Option<String> },
+    /// Claude скасував або повторив кроки.
+    History(String),
 }
 
 struct State {
@@ -142,7 +150,7 @@ impl Out {
 
 async fn dispatch(st: &Arc<State>, tool: &str, input: Value) -> BridgeResponse {
     let read_only = er_agent::mcp::READ_ONLY.contains(&tool);
-    // Пауза: чекаємо до 10 хв, поки людина не продовжить.
+    // Пауза: чекаємо до 40 с, поки людина не продовжить (Claude Desktop обриває виклики приблизно на 60 с).
     let t0 = Instant::now();
     loop {
         let (paused, stopped) = {
@@ -155,8 +163,8 @@ async fn dispatch(st: &Arc<State>, tool: &str, input: Value) -> BridgeResponse {
         if !paused {
             break;
         }
-        if t0.elapsed() > Duration::from_secs(600) {
-            return err("Користувач поставив редагування на паузу. Спитай у чаті, чи продовжувати.");
+        if t0.elapsed() > Duration::from_secs(40) {
+            return err("Користувач поставив редагування на паузу в Edit Room. Нічого не змінюй: напиши в чаті, що чекаєш, і продовжуй, коли він скаже (тоді повтори цей виклик).");
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -194,6 +202,9 @@ async fn run(st: &Arc<State>, tool: &str, input: Value, read_only: bool) -> Out 
         "save_project" => save_project(st, &input),
         "export_video" => export_video(st, &input),
         "export_status" => export_status(st),
+        "get_editor_state" => editor_state(st),
+        "set_playhead" => set_playhead(st, &input),
+        "undo" | "redo" => history(st, tool, &input),
         _ => {
             let origin = if read_only { EditOrigin::User } else { agent_origin(st) };
             let ctx = ToolCtx { editor: st.editor.clone(), origin, merge: None };
@@ -387,6 +398,92 @@ fn export_video(st: &Arc<State>, input: &Value) -> Out {
         st2.ctx.request_repaint();
     });
     Out::ok(format!("Експорт {height}p почато"), "Експорт почато у фоні. Перевіряй export_status (зазвичай від кількох секунд до кількох хвилин).")
+}
+
+fn editor_state(st: &Arc<State>) -> Out {
+    let (playhead, selected, playing, path) = {
+        let s = st.shared.lock().unwrap();
+        (s.playhead, s.selected.clone(), s.playing, s.project_path.clone())
+    };
+    let ed = st.editor.lock().unwrap();
+    let p = &ed.project;
+    let r2 = |x: f64| (x * 1000.0).round() / 1000.0;
+    // Виділений кліп у тому ж вигляді, що й у get_timeline.
+    let clip = selected.as_ref().and_then(|id| p.clip(id).map(|c| (id, c))).and_then(|(id, c)| {
+        let tl = tools::timeline_json(p, c.start, c.end());
+        let tracks = tl["tracks"].as_array()?.clone();
+        tracks.into_iter().find_map(|t| {
+            let mut c = t["clips"].as_array()?.iter().find(|c| c["id"] == *id)?.clone();
+            c["track"] = t["track"].clone();
+            c["track_kind"] = t["kind"].clone();
+            Some(c)
+        })
+    });
+    // Кліпи під плейхедом на всіх доріжках.
+    let under: Vec<Value> = p
+        .tracks
+        .iter()
+        .flat_map(|t| t.clips.iter().filter(|c| c.start.secs() <= playhead && playhead < c.end().secs()).map(move |c| json!({"clip_id": c.id, "track_id": t.id})))
+        .collect();
+    let v = json!({
+        "playhead_sec": r2(playhead),
+        "playing": playing,
+        "selected_clip": clip,
+        "clips_at_playhead": under,
+        "project_file": path.map(|p| p.to_string_lossy().to_string()),
+        "unsaved_changes": ed.dirty,
+        "undo": ed.undo_label(),
+        "redo": ed.redo_label(),
+        "claude_run_steps": ed.active_run().map(|r| ed.run_steps(r)),
+        "duration_sec": r2(p.duration().secs()),
+    });
+    Out::ok("Стан вікна", v.to_string())
+}
+
+fn set_playhead(st: &Arc<State>, input: &Value) -> Out {
+    let select = input["clip_id"].as_str().map(str::to_string);
+    let mut at = input["at_sec"].as_f64().filter(|t| t.is_finite() && *t >= 0.0);
+    {
+        let ed = st.editor.lock().unwrap();
+        if let Some(id) = &select {
+            let Some(c) = ed.project.clip(id) else { return Out::fail(format!("кліпа {id} немає")) };
+            at = at.or(Some(c.start.secs()));
+        }
+        at = at.map(|t| t.min(ed.project.duration().secs()));
+    }
+    let Some(t) = at else { return Out::fail("потрібен at_sec або clip_id") };
+    {
+        // Одразу, щоб наступний get_editor_state уже бачив нове місце.
+        let mut s = st.shared.lock().unwrap();
+        s.playhead = t;
+        if select.is_some() {
+            s.selected = select.clone();
+        }
+    }
+    st.emit(McpEvent::Seek { at, select });
+    Out::ok(format!("Плейхед → {t:.2} с"), "OK")
+}
+
+fn history(st: &Arc<State>, tool: &str, input: &Value) -> Out {
+    let steps = input["steps"].as_u64().unwrap_or(1).clamp(1, 50);
+    let mut done = vec![];
+    {
+        let mut ed = st.editor.lock().unwrap();
+        for _ in 0..steps {
+            let l = if tool == "undo" { ed.undo() } else { ed.redo() };
+            match l {
+                Some(l) => done.push(l),
+                None => break,
+            }
+        }
+    }
+    if done.is_empty() {
+        return Out::fail(if tool == "undo" { "немає що скасовувати" } else { "немає що повторювати" });
+    }
+    let verb = if tool == "undo" { "Скасовано" } else { "Повторено" };
+    let msg = format!("{verb}: {}", done.join("; "));
+    st.emit(McpEvent::History(msg.clone()));
+    Out::ok(msg.clone(), msg)
 }
 
 fn export_status(st: &Arc<State>) -> Out {

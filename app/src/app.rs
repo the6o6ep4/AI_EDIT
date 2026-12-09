@@ -544,6 +544,20 @@ impl EditRoomApp {
                 self.toast(format!("Claude зберіг {}", path.display()), false);
                 self.project_path = Some(path);
             }
+            McpEvent::Seek { at, select } => {
+                if let Some(id) = select {
+                    self.selected = Some(id);
+                }
+                if let Some(t) = at {
+                    let t = Time::from_secs(t);
+                    self.seek(t);
+                    self.timeline.reveal(t, self.tl_width);
+                }
+            }
+            McpEvent::History(msg) => {
+                self.toast(format!("Claude: {msg}"), false);
+                self.preview.invalidate();
+            }
         }
     }
 
@@ -558,6 +572,9 @@ impl EditRoomApp {
         s.project_path = self.project_path.clone();
         s.step_delay_ms = self.prefs.step_delay_ms;
         s.whisper = self.prefs.whisper();
+        s.playhead = self.playhead.secs();
+        s.selected = self.selected.clone();
+        s.playing = self.playing.is_some();
     }
 
     // ------------------------------------------------------------------ UI
