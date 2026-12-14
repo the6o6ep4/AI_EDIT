@@ -944,7 +944,7 @@ async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, Too
                 (PathBuf::from(&m.path), m.name.clone(), m.duration)
             };
             let times: Vec<f64> = a.times_sec.into_iter().take(MAX_FRAMES).map(|s| s.clamp(0.0, (dur.secs() - 0.05).max(0.0))).collect();
-            let jobs: Vec<(PathBuf, f64)> = times.iter().map(|s| (path.clone(), *s)).collect();
+            let jobs: Vec<(PathBuf, f64, String)> = times.iter().map(|s| (path.clone(), *s, format!("{s:.2}s"))).collect();
             let content = frames_content(jobs).await?;
             Ok(ToolResult { content, is_error: false, summary: format!("Подивився {} кадр(и) з «{name}»", times.len()), changed: vec![], control: None })
         }
@@ -958,7 +958,8 @@ async fn run(name: &str, input: &Value, ctx: &ToolCtx) -> Result<ToolResult, Too
                 for s in a.times_sec.into_iter().take(MAX_FRAMES) {
                     let at = t(s);
                     match frame_source_at(p, at) {
-                        Some((path, src)) => jobs.push((path, src.secs())),
+                        // Підпис — час таймлайну, який просив Claude, а не час усередині файлу.
+                        Some((path, src)) => jobs.push((path, src.secs(), format!("{s:.2}s (джерело {:.2}s)", src.secs()))),
                         None => notes.push(format!("{s:.2}s: чорний кадр (немає відео)")),
                     }
                     let texts: Vec<String> = p
@@ -1750,9 +1751,9 @@ fn first_track(ctx: &ToolCtx, kind: TrackKind) -> Result<String, ToolResult> {
     ed.project.tracks.iter().find(|t| t.kind == kind).map(|t| t.id.clone()).ok_or_else(|| ToolResult::error("немає доріжки потрібного типу; додай її через add_track"))
 }
 
-async fn frames_content(jobs: Vec<(PathBuf, f64)>) -> Result<Vec<Value>, ToolResult> {
+async fn frames_content(jobs: Vec<(PathBuf, f64, String)>) -> Result<Vec<Value>, ToolResult> {
     let results = tokio::task::spawn_blocking(move || {
-        jobs.into_iter().map(|(p, s)| (s, er_media::frames::grab_jpeg(&p, Time::from_secs(s), FRAME_WIDTH))).collect::<Vec<_>>()
+        jobs.into_iter().map(|(p, s, label)| (label, er_media::frames::grab_jpeg(&p, Time::from_secs(s), FRAME_WIDTH))).collect::<Vec<_>>()
     })
     .await
     .map_err(|e| ToolResult::error(e.to_string()))?;
@@ -1760,10 +1761,10 @@ async fn frames_content(jobs: Vec<(PathBuf, f64)>) -> Result<Vec<Value>, ToolRes
     for (s, r) in results {
         match r {
             Ok(jpeg) => {
-                content.push(json!({"type":"text","text": format!("Кадр {s:.2}s:")}));
+                content.push(json!({"type":"text","text": format!("Кадр {s}:")}));
                 content.push(json!({"type":"image","source":{"type":"base64","media_type":"image/jpeg","data": base64::engine::general_purpose::STANDARD.encode(jpeg)}}));
             }
-            Err(e) => content.push(json!({"type":"text","text": format!("Кадр {s:.2}s: не вдалося отримати ({e})")})),
+            Err(e) => content.push(json!({"type":"text","text": format!("Кадр {s}: не вдалося отримати ({e})")})),
         }
     }
     Ok(content)

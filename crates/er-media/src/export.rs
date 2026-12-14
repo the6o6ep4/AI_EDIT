@@ -597,15 +597,21 @@ pub fn run(plan: &ExportPlan, mut progress: impl FnMut(f32)) -> Result<()> {
         .spawn()
         .context("не вдалося запустити ffmpeg")?;
     let stderr = child.stderr.take().unwrap();
+    // Лише рядки з помилками (до 8) і останній рядок: статистика x264 у хвості ховала причину
+    // і марно витрачала токени Claude.
     let err_thread = std::thread::spawn(move || {
-        let mut tail: Vec<String> = vec![];
+        let (mut errs, mut last) = (Vec::<String>::new(), String::new());
         for l in BufReader::new(stderr).lines().map_while(Result::ok) {
-            tail.push(l);
-            if tail.len() > 20 {
-                tail.remove(0);
+            let low = l.to_ascii_lowercase();
+            if errs.len() < 8 && (low.contains("error") || low.contains("invalid") || low.contains("cannot") || low.contains("no such")) {
+                errs.push(l.clone());
             }
+            last = l;
         }
-        tail.join("\n")
+        if !errs.contains(&last) {
+            errs.push(last);
+        }
+        errs.join("\n")
     });
     let total = plan.duration.secs().max(0.001);
     for line in BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok) {
@@ -664,7 +670,8 @@ mod tests {
             .unwrap()[0]
             .clone();
         e.apply(Command::SetTransition { clip: c2.clone(), transition: Some(Transition { kind: TransitionKind::SlideLeft, duration: Time::from_secs(0.5) }) }, EditOrigin::User).unwrap();
-        e.apply(Command::SetFades { clip: c2, fade_in: Time::ZERO, fade_out: Time::from_secs(1.0) }, EditOrigin::User).unwrap();
+        e.apply(Command::SetFades { clip: c2.clone(), fade_in: Time::ZERO, fade_out: Time::from_secs(1.0) }, EditOrigin::User).unwrap();
+        e.apply(Command::AddEffect { clip: c2, effect: Effect::Zoom { from: 1.0, to: 1.1 } }, EditOrigin::User).unwrap();
         let plan = plan(&e.project, Path::new("/tmp/out.mp4"), &ExportOptions { size: Some((1280, 720)), ..Default::default() }).unwrap();
         let g = graph(&plan.args);
         assert!(plan.args.windows(2).any(|w| w[0] == "-ss" && w[1] == "2.0000"), "{:?}", plan.args);
@@ -676,6 +683,8 @@ mod tests {
         assert!(g.contains("adelay=1000|1000"), "{g}");
         assert!(g.contains("drawtext=fontfile="), "{g}");
         assert!(g.contains("overlay=format=auto"), "{g}");
+        // Наїзд: спершу частота проєкту, інакше zoompan множить кадри (десятки ГБ пам'яті).
+        assert!(g.contains("fps=30/1,zoompan=") && g.contains(":fps=30/1"), "{g}");
         assert_eq!(plan.duration, Time::from_secs(5.0));
     }
 

@@ -100,7 +100,7 @@ pub fn app_tool_definitions() -> Vec<Value> {
                 "height":{"type":"integer","enum":[720,1080,1440,2160],"description":"Висота кадру (типово 1080), ширина — за пропорціями проєкту"},
                 "codec":{"type":"string","enum":["h264","h265"]},
                 "fps":{"type":"integer","description":"Частота кадрів; без неї — як у проєкті"}},"required":["path"]}}),
-        json!({"name":"export_status","description":"Стан експорту відео: прогрес, готовий файл або помилка.","input_schema":{"type":"object","properties":{}}}),
+        json!({"name":"export_status","description":"Стан експорту відео: сам чекає завершення (до кількох хвилин) і повертає готовий файл або помилку. Не опитуй його в циклі.","input_schema":{"type":"object","properties":{}}}),
         json!({"name":"get_editor_state","description":"Що зараз бачить користувач у вікні Edit Room: позиція плейхеда, виділений кліп (з деталями), чи йде відтворення, файл проєкту, чи є незбережені зміни, що скасує/повторить Ctrl+Z. «Тут», «цей кліп», «з цього місця» в проханнях користувача означають саме це.",
             "input_schema":{"type":"object","properties":{}}}),
         json!({"name":"set_playhead","description":"Перемістити плейхед (і за бажанням виділити кліп), щоб показати користувачеві місце, про яке ти пишеш. Проєкт не змінює.",

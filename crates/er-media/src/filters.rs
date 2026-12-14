@@ -20,7 +20,7 @@ pub fn framing(f: &Framing, w: u32, h: u32) -> String {
 }
 
 /// Фільтр одного ефекту для кадру `w`x`h`.
-pub fn effect(e: &Effect, w: u32, h: u32) -> String {
+pub fn effect(e: &Effect, w: u32, h: u32, fps: &str) -> String {
     match e {
         Effect::Color { exposure, contrast, saturation, temperature } => {
             let mut s = format!("eq=brightness={:.3}:contrast={:.3}:saturation={:.3}", exposure * 0.3, 1.0 + contrast, 1.0 + saturation);
@@ -33,8 +33,10 @@ pub fn effect(e: &Effect, w: u32, h: u32) -> String {
         Effect::Sharpen { amount } => format!("unsharp=5:5:{amount:.2}"),
         Effect::Vignette { amount } => format!("vignette=angle={:.3}", 0.2 + amount.clamp(0.0, 1.0) * 0.6),
         // Плавний наїзд за ~5 с (150 кадрів при 30 fps), розмір кадру не змінюється.
+        // zoompan видає по кадру на кожен вхідний зі своєю частотою: без fps перед ним кліп 24 к/с стискався
+        // в часі, а далі ланцюжок розростався до десятків тисяч кадрів (десятки ГБ пам'яті, «Cannot allocate memory»).
         Effect::Zoom { from, to } => format!(
-            "zoompan=z='{from:.3}+({to:.3}-{from:.3})*min(on/150,1)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={w}x{h}:fps=30"
+            "fps={fps},zoompan=z='{from:.3}+({to:.3}-{from:.3})*min(on/150,1)':d=1:x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':s={w}x{h}:fps={fps}"
         ),
         Effect::BlackAndWhite => "hue=s=0".into(),
     }
@@ -149,9 +151,9 @@ pub fn clip_look(c: &Clip, w: u32, h: u32, fps: &str, uid: &str) -> String {
             parts.push(format!("format=gbrap,despill=type={}:mix=0.5:expand=0,format=yuva420p", if k.is_blue() { "blue" } else { "green" }));
         }
     }
-    parts.extend(effects.iter().filter(|e| !matches!(e, Effect::Zoom { .. })).map(|e| effect(e, w, h)));
+    parts.extend(effects.iter().filter(|e| !matches!(e, Effect::Zoom { .. })).map(|e| effect(e, w, h, fps)));
     parts.push(framing(&c.framing, w, h) + &grade_primary(grade) + &grade_secondary(grade, w, h, fps, uid));
-    parts.extend(effects.iter().filter(|e| matches!(e, Effect::Zoom { .. })).map(|e| effect(e, w, h)));
+    parts.extend(effects.iter().filter(|e| matches!(e, Effect::Zoom { .. })).map(|e| effect(e, w, h, fps)));
     parts.join(",")
 }
 

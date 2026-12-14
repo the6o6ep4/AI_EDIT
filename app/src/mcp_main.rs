@@ -91,7 +91,7 @@ fn main() {
                             let (tx, rx) = mpsc::channel();
                             let n2 = name.clone();
                             std::thread::spawn(move || {
-                                let _ = tx.send(call(&n2, args, &launch));
+                                let _ = tx.send(if n2 == "export_status" { export_status_wait(args, &launch) } else { call(&n2, args, &launch) });
                             });
                             match wait(&rx, &out, progress.as_ref(), &name) {
                                 Some(r) => r,
@@ -251,6 +251,20 @@ fn call(name: &str, args: Value, launch: &Mutex<Option<Instant>>) -> CallResult 
             Err(e) => CallResult::error(format!("Незрозуміла відповідь Edit Room: {e}")),
         },
         _ => CallResult::error("Edit Room закрився, не відповівши. Відкрий програму і повтори."),
+    }
+}
+
+/// export_status чекає кінця експорту тут, а не опитуванням з боку Claude: кожне опитування — окремий
+/// хід моделі й токени підписки. Довше за reply_limit не тримаємо — тоді Claude отримає job_id.
+fn export_status_wait(args: Value, launch: &Mutex<Option<Instant>>) -> CallResult {
+    let t0 = Instant::now();
+    loop {
+        let r = call("export_status", args.clone(), launch);
+        let running = !r.is_error && r.content.iter().any(|c| c["text"].as_str().is_some_and(|t| t.starts_with("Іде експорт")));
+        if !running || t0.elapsed() + Duration::from_secs(4) > reply_limit() {
+            return r;
+        }
+        std::thread::sleep(Duration::from_secs(2));
     }
 }
 
