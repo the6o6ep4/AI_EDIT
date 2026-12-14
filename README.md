@@ -90,6 +90,15 @@ cargo test --workspace
 
 Вручну для Claude Code: `claude mcp add --scope user edit-room -- "C:\Program Files\Edit Room\edit-room-mcp.exe"`.
 
+### Claude Code
+
+- Готові сценарії монтажу як слеш-команди (набери `/` у Claude Code):
+  - `/mcp__edit-room__reels <папка> [секунди] [стиль]` — вертикальний ролик 9:16 для Reels / Shorts / TikTok;
+  - `/mcp__edit-room__clean_talk [папка]` — прибрати паузи, «е-е», повторні дублі, додати субтитри й вирівняти гучність;
+  - `/mcp__edit-room__subtitles [стиль]` — субтитри з транскрипту до поточного монтажу;
+  - `/mcp__edit-room__review` — перевірити монтаж і виправити технічні огріхи.
+- Claude Code не обриває виклики через 60 с, тому для нього сервер тримає відповідь до 5 хв: трекінг, перевірка рендера чи перше відкриття вікна приходять одразу результатом, без `wait_for_result`. Змінити можна через `EDIT_ROOM_MCP_WAIT_SECS`.
+
 Вручну для Claude Desktop: Налаштування → Developer → Edit Config, і в `claude_desktop_config.json` додай:
 
 ```json

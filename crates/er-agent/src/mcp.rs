@@ -20,6 +20,67 @@ How to work:
 4. Before you are done: check_timeline (gaps, black or frozen frames, silence, loudness of the real render) and render_preview_frames at key moments; fix what you find. Then call finish with a short summary in the user's language, and save_project. Export a video file with export_video only when the user asks (export_status shows progress).
 If a tool answers that the user paused or stopped editing, wait for the user in the chat. If a tool answers that it is still running in the background with a job_id, call wait_for_result with that job_id (repeat while it is still running) instead of calling the tool again. Use set_playhead to show the user a moment you talk about, and undo only to take back your own last steps. Write all user-facing text (summaries, markers, captions you invent) in the user's language; the default is Ukrainian."#;
 
+/// Готові сценарії монтажу (MCP prompts). Claude Code показує їх як слеш-команди `/mcp__edit-room__<name>`.
+/// (name, опис, аргументи [(назва, опис, обов'язковий)], шаблон з {аргумент}).
+type Prompt = (&'static str, &'static str, &'static [(&'static str, &'static str, bool)], &'static str);
+
+pub const PROMPTS: &[Prompt] = &[
+    (
+        "reels",
+        "Вертикальний ролик 9:16 для Reels / Shorts / TikTok з файлів у папці",
+        &[("folder", "Повний шлях до папки з відео", true), ("seconds", "Тривалість, с (типово 30)", false), ("style", "Настрій і темп (напр. динамічно, під музику)", false)],
+        "Змонтуй вертикальний ролик 9:16 тривалістю близько {seconds} с з файлів у папці {folder}. Стиль: {style}.\n\
+Порядок: find_media → import_media → дочекайся аналізу (list_media) → подивись сцени й ключові кадри (get_media_analysis, view_frames) → коротко напиши план у чаті → set_format 9:16 → збери найкращі моменти (add_clip, cut_range), гачок у перші 2 секунди → reframe → переходи й субтитри, якщо є мова (generate_captions) → check_timeline і render_preview_frames → виправ знайдене → finish і save_project.",
+    ),
+    (
+        "clean_talk",
+        "Почистити розмовне відео: паузи, «е-е», повторні дублі, субтитри",
+        &[("folder", "Папка з файлами (порожньо — поточний проєкт)", false)],
+        "Почисти розмовне відео (папка: {folder}; якщо не вказана — працюй з поточним проєктом).\n\
+Порядок: get_editor_state, get_project_summary; за потреби find_media і import_media → дочекайся транскрипту → remove_silences → remove_filler_words → find_retakes і remove_source_ranges для гірших дублів (покажи в чаті, що ріжеш) → generate_captions → set_master_audio з нормалізацією гучності → check_timeline і render_preview_frames → finish і save_project.",
+    ),
+    (
+        "subtitles",
+        "Додати субтитри з транскрипту до поточного монтажу",
+        &[("style", "Стиль субтитрів (напр. великі по центру, з плашкою)", false)],
+        "Додай субтитри до поточного монтажу. Стиль: {style}.\n\
+Порядок: get_project_summary, list_media (чи готовий транскрипт) → generate_captions → render_preview_frames у 2–3 моментах, щоб текст не перекривав важливе й читався → виправ розмір і позицію (edit_text) → finish.",
+    ),
+    (
+        "review",
+        "Перевірити поточний монтаж і виправити технічні проблеми",
+        &[],
+        "Перевір поточний монтаж: check_timeline (дірки, накладання, чорні й застиглі кадри, тиша, гучність) і render_preview_frames на стиках і в ключових місцях. Перелічи в чаті, що знайшов, виправ очевидне (не чіпай кліпи locked_by_user і правки користувача), а спірне спитай. Потім finish.",
+    ),
+];
+
+fn prompt_def(p: &Prompt) -> Value {
+    let args: Vec<Value> = p.2.iter().map(|(n, d, r)| json!({"name": n, "description": d, "required": r})).collect();
+    json!({"name": p.0, "description": p.1, "arguments": args})
+}
+
+/// Текст сценарію з підставленими аргументами; незадані — «на твій розсуд» / типові.
+fn prompt_get(id: &Value, params: &Value) -> Value {
+    let name = params["name"].as_str().unwrap_or_default();
+    let Some(p) = PROMPTS.iter().find(|p| p.0 == name) else {
+        return rpc_error(id, -32602, &format!("Unknown prompt: {name}"));
+    };
+    let mut text = p.3.to_string();
+    for (arg, _, required) in p.2 {
+        let v = params["arguments"][*arg].as_str().map(str::trim).filter(|s| !s.is_empty());
+        if *required && v.is_none() {
+            return rpc_error(id, -32602, &format!("Missing argument: {arg}"));
+        }
+        let fallback = match *arg {
+            "seconds" => "30",
+            "folder" => "не вказана",
+            _ => "на твій розсуд",
+        };
+        text = text.replace(&format!("{{{arg}}}"), v.unwrap_or(fallback));
+    }
+    reply(id, json!({"description": p.1, "messages": [{"role": "user", "content": {"type": "text", "text": text}}]}))
+}
+
 /// Інструменти рівня програми (файли, проєкт, експорт), яких немає серед інструментів монтажу.
 pub fn app_tool_definitions() -> Vec<Value> {
     vec![
@@ -160,11 +221,11 @@ pub fn handle(msg: &Value) -> Incoming {
     let r = match method {
         "initialize" => {
             let v = negotiate(params["protocolVersion"].as_str());
-            reply(&id, json!({"protocolVersion": v, "capabilities": {"tools": {"listChanged": false}}, "serverInfo": server_info(), "instructions": INSTRUCTIONS}))
+            reply(&id, json!({"protocolVersion": v, "capabilities": {"tools": {"listChanged": false}, "prompts": {"listChanged": false}}, "serverInfo": server_info(), "instructions": INSTRUCTIONS}))
         }
         "server/discover" => reply(
             &id,
-            json!({"resultType":"complete","supportedVersions": PROTOCOL_VERSIONS, "capabilities": {"tools": {}}, "serverInfo": server_info(), "instructions": INSTRUCTIONS, "ttlMs": 3_600_000, "cacheScope": "private"}),
+            json!({"resultType":"complete","supportedVersions": PROTOCOL_VERSIONS, "capabilities": {"tools": {}, "prompts": {}}, "serverInfo": server_info(), "instructions": INSTRUCTIONS, "ttlMs": 3_600_000, "cacheScope": "private"}),
         ),
         "ping" => reply(&id, json!({})),
         "tools/list" => {
@@ -182,7 +243,8 @@ pub fn handle(msg: &Value) -> Incoming {
             }
         }
         "resources/list" => reply(&id, json!({"resultType":"complete","resources": []})),
-        "prompts/list" => reply(&id, json!({"resultType":"complete","prompts": []})),
+        "prompts/list" => reply(&id, json!({"resultType":"complete","prompts": PROMPTS.iter().map(prompt_def).collect::<Vec<_>>()})),
+        "prompts/get" => prompt_get(&id, params),
         _ => rpc_error(&id, -32601, &format!("Method not found: {method}")),
     };
     Incoming::Reply(Some(r))
@@ -254,6 +316,27 @@ mod tests {
         assert_eq!(r["error"]["code"], -32602);
         let r = rep(json!({"jsonrpc":"2.0","id":4,"method":"bogus"}));
         assert_eq!(r["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn prompts_list_and_get() {
+        let r = rep(json!({"jsonrpc":"2.0","id":1,"method":"prompts/list"}));
+        let names: Vec<&str> = r["result"]["prompts"].as_array().unwrap().iter().map(|p| p["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["reels", "clean_talk", "subtitles", "review"]);
+        let r = rep(json!({"jsonrpc":"2.0","id":2,"method":"prompts/get","params":{"name":"reels","arguments":{"folder":"D:\\Відео"}}}));
+        let text = r["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+        assert!(text.contains("D:\\Відео") && text.contains("близько 30 с") && !text.contains('{'), "{text}");
+        let r = rep(json!({"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"reels","arguments":{}}}));
+        assert_eq!(r["error"]["code"], -32602);
+        let r = rep(json!({"jsonrpc":"2.0","id":4,"method":"prompts/get","params":{"name":"nope"}}));
+        assert_eq!(r["error"]["code"], -32602);
+        // Усі інструменти, згадані в сценаріях, існують.
+        let tools: Vec<String> = all_tools().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
+        for p in PROMPTS {
+            for w in p.3.split(|c: char| !(c.is_ascii_lowercase() || c == '_')).filter(|w| w.contains('_')) {
+                assert!(tools.iter().any(|t| t == w) || w == "locked_by_user", "{} згадує невідомий {w}", p.0);
+            }
+        }
     }
 
     #[test]

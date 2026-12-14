@@ -20,11 +20,20 @@ use std::time::{Duration, Instant};
 
 type Out = Arc<Mutex<std::io::Stdout>>;
 
+/// Клієнт — Claude Code (за clientInfo.name з initialize).
+static CLAUDE_CODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Скільки чекати відповіді інструмента, перш ніж віддати Claude job_id.
 /// Claude Desktop обриває виклики MCP приблизно через 60 с, тож відповідаємо раніше.
+/// Claude Code чекає довго (MCP_TOOL_TIMEOUT), тож там тримаємо виклик до 5 хв — без зайвих wait_for_result.
 fn reply_limit() -> Duration {
-    let secs = std::env::var("EDIT_ROOM_MCP_WAIT_SECS").ok().and_then(|s| s.parse::<f64>().ok()).filter(|s| *s > 0.0).unwrap_or(45.0);
+    let default = if CLAUDE_CODE.load(std::sync::atomic::Ordering::Relaxed) { 300.0 } else { 45.0 };
+    let secs = std::env::var("EDIT_ROOM_MCP_WAIT_SECS").ok().and_then(|s| s.parse::<f64>().ok()).filter(|s| *s > 0.0).unwrap_or(default);
     Duration::from_secs_f64(secs)
+}
+
+fn is_claude_code(m: &Value) -> bool {
+    m["method"] == "initialize" && m["params"]["clientInfo"]["name"].as_str().is_some_and(|n| n.to_ascii_lowercase().contains("claude-code"))
 }
 
 /// Довгі виклики, що не вклались у час відповіді: виконуються далі, результат забирає wait_for_result.
@@ -63,6 +72,9 @@ fn main() {
         // Пакет запитів (старі версії протоколу) — по одному.
         let msgs = if let Value::Array(a) = msg { a } else { vec![msg] };
         for m in msgs {
+            if is_claude_code(&m) {
+                CLAUDE_CODE.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             match mcp::handle(&m) {
                 Incoming::Reply(Some(r)) => send(&out, &r),
                 Incoming::Reply(None) => {}
